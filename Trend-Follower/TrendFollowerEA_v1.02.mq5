@@ -309,7 +309,9 @@ bool ValidateConfirmedPosition(const ulong ticket)
    double step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
    double tick = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
    bool sideOK = (actualType == expectedType);
-   bool volumeOK = (step > 0.0 && actualVolume > 0.0 && actualVolume <= pendingRequestedVolume + step * 0.5);
+   bool volumeOK = (step > 0.0 && actualVolume >= SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN) &&
+                    actualVolume <= pendingRequestedVolume + step * 0.5 &&
+                    MathAbs(actualVolume / step - MathRound(actualVolume / step)) <= 1e-6);
    double referencePrice = (pendingReportedFillPrice > 0.0 ? pendingReportedFillPrice : pendingRequestedEntry);
    double maxPriceDeviation = (pendingReportedFillPrice > 0.0 ? tick * 2.0 : 20.0 * _Point + (double)SymbolInfoInteger(_Symbol, SYMBOL_SPREAD) * _Point);
    bool priceOK = (actualPrice > 0.0 && MathIsValidNumber(actualPrice) && referencePrice > 0.0 &&
@@ -391,6 +393,7 @@ void ReconcilePendingEntry()
       return;
      }
 
+   int timeoutSeconds = 30;
    bool activeOrderFound = false;
    for(int i = OrdersTotal() - 1; i >= 0; i--)
      {
@@ -401,7 +404,14 @@ void ReconcilePendingEntry()
      }
    if(activeOrderFound)
      {
-      if(!pendingLogIssued)
+      if(pendingEntryTime > 0 && (TimeCurrent() - pendingEntryTime) >= timeoutSeconds)
+        {
+         emergencyLock = true;
+         if(!pendingLogIssued)
+            PrintFormat("PENDING_ACTIVE_ORDER_TIMEOUT | seconds=%d | active order remains; no cancel or resend; manual reconciliation required", timeoutSeconds);
+         pendingLogIssued = true;
+        }
+      else if(!pendingLogIssued)
         {
          Print("PENDING_ENTRY_ACTIVE_ORDER | waiting for terminal state; no resend");
          pendingLogIssued = true;
@@ -409,7 +419,6 @@ void ReconcilePendingEntry()
       return;
      }
 
-   int timeoutSeconds = 30;
    if(pendingEntryTime == 0 || (TimeCurrent() - pendingEntryTime) < timeoutSeconds) return;
 
    bool historyEvidence = false;
@@ -742,6 +751,7 @@ void OnDeinit(const int reason)
 void OnTick()
   {
    UpdatePeakEquity();
+   if(emergencyLock) return;
 
    // Reconcile uncertain accepted requests; never blindly resend them.
    if(pendingEntryConfirmation)
