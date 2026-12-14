@@ -1,5 +1,5 @@
 //+------------------------------------------------------------------+
-//|                                      TrendFollowerEA_v1.01.mq5   |
+//|                                      TrendFollowerEA_v1.03.mq5   |
 //| Technical reliability update of v1.00.                            |
 //| Strategy rules and input defaults intentionally preserved.       |
 //| DEMO / Strategy Tester only until independently validated.       |
@@ -49,6 +49,11 @@ enum DD_STATE { DD_NORMAL=0, DD_BLOCKED=1, DD_RECOVERED=2 };
 DD_STATE drawdownState = DD_NORMAL;
 string   peakVariableName = "";
 string   stateVariablePrefix = "";
+bool     activePositionSnapshot = false;
+ulong    activePositionTicket = 0;
+ENUM_POSITION_TYPE activePositionType = POSITION_TYPE_BUY;
+double   activePositionVolume = 0.0;
+double   activePositionEntry = 0.0;
 
 //+------------------------------------------------------------------+
 //| Utility: stable hash for a terminal Global Variable key          |
@@ -138,6 +143,11 @@ void SaveRuntimeState()
    GlobalVariableSet(StateKey("ENTRY"), pendingRequestedEntry);
    GlobalVariableSet(StateKey("FILL"), pendingReportedFillPrice);
    GlobalVariableSet(StateKey("SL"), pendingRequestedSL);
+   GlobalVariableSet(StateKey("ACTIVE"), activePositionSnapshot ? 1.0 : 0.0);
+   GlobalVariableSet(StateKey("ACTICKET"), (double)activePositionTicket);
+   GlobalVariableSet(StateKey("ACTYPE"), (double)activePositionType);
+   GlobalVariableSet(StateKey("ACVOL"), activePositionVolume);
+   GlobalVariableSet(StateKey("ACENTRY"), activePositionEntry);
    GlobalVariablesFlush();
   }
 
@@ -154,6 +164,11 @@ void LoadRuntimeState()
    if(GlobalVariableCheck(StateKey("ENTRY"))) pendingRequestedEntry = GlobalVariableGet(StateKey("ENTRY"));
    if(GlobalVariableCheck(StateKey("FILL"))) pendingReportedFillPrice = GlobalVariableGet(StateKey("FILL"));
    if(GlobalVariableCheck(StateKey("SL"))) pendingRequestedSL = GlobalVariableGet(StateKey("SL"));
+   if(GlobalVariableCheck(StateKey("ACTIVE"))) activePositionSnapshot = (GlobalVariableGet(StateKey("ACTIVE")) > 0.5);
+   if(GlobalVariableCheck(StateKey("ACTICKET"))) activePositionTicket = (ulong)GlobalVariableGet(StateKey("ACTICKET"));
+   if(GlobalVariableCheck(StateKey("ACTYPE"))) activePositionType = (ENUM_POSITION_TYPE)(int)GlobalVariableGet(StateKey("ACTYPE"));
+   if(GlobalVariableCheck(StateKey("ACVOL"))) activePositionVolume = GlobalVariableGet(StateKey("ACVOL"));
+   if(GlobalVariableCheck(StateKey("ACENTRY"))) activePositionEntry = GlobalVariableGet(StateKey("ACENTRY"));
    PrintFormat("RUNTIME_STATE_RECOVERED | pending=%s | emergency_lock=%s | order=%I64u | deal=%I64u",
                pendingEntryConfirmation ? "true" : "false", emergencyLock ? "true" : "false",
                pendingOrderTicket, pendingDealTicket);
@@ -170,6 +185,29 @@ void ClearPendingRuntimeState()
    pendingReportedFillPrice = 0.0;
    pendingRequestedSL = 0.0;
    pendingLogIssued = false;
+   SaveRuntimeState();
+  }
+
+void SaveActivePositionSnapshot(const ulong ticket)
+  {
+   if(!PositionSelectByTicket(ticket)) return;
+   activePositionSnapshot = true;
+   activePositionTicket = ticket;
+   activePositionType = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+   activePositionVolume = PositionGetDouble(POSITION_VOLUME);
+   activePositionEntry = PositionGetDouble(POSITION_PRICE_OPEN);
+   SaveRuntimeState();
+   PrintFormat("ACTIVE_POSITION_SNAPSHOT_SAVED | ticket=%I64u | type=%s | volume=%.8f | entry=%.*f",
+               ticket, activePositionType == POSITION_TYPE_BUY ? "BUY" : "SELL",
+               activePositionVolume, _Digits, activePositionEntry);
+  }
+
+void ClearActivePositionSnapshot()
+  {
+   activePositionSnapshot = false;
+   activePositionTicket = 0;
+   activePositionVolume = 0.0;
+   activePositionEntry = 0.0;
    SaveRuntimeState();
   }
 
@@ -195,19 +233,20 @@ bool ValidateRecoveredPosition(const ulong ticket)
                     volume <= SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX) &&
                     MathAbs(volume / step - MathRound(volume / step)) <= 1e-6);
    bool priceOK = (openPrice > 0.0 && MathIsValidNumber(openPrice));
+   bool snapshotOK = (activePositionSnapshot && ticket == activePositionTicket &&
+                      type == activePositionType &&
+                      MathAbs(volume - activePositionVolume) <= step * 0.5 &&
+                      tick > 0.0 && MathAbs(openPrice - activePositionEntry) <= tick * 0.5);
    bool stopSideOK = (tick > 0.0 && sl > 0.0 &&
                       ((type == POSITION_TYPE_BUY && sl < bid) ||
                        (type == POSITION_TYPE_SELL && sl > ask)));
-   bool stopDistanceOK = false;
-   if(stopSideOK)
-     {
-      ENUM_ORDER_TYPE orderType = (type == POSITION_TYPE_BUY ? ORDER_TYPE_BUY : ORDER_TYPE_SELL);
-      stopDistanceOK = ValidateStop(orderType, sl, bid, ask);
-     }
-   PrintFormat("RECOVERED_POSITION_CHECK | ticket=%I64u | volume_ok=%s | price_ok=%s | stop_side_ok=%s | stop_distance_ok=%s",
-               ticket, volumeOK ? "true" : "false", priceOK ? "true" : "false",
-               stopSideOK ? "true" : "false", stopDistanceOK ? "true" : "false");
-   if(volumeOK && priceOK && stopSideOK && stopDistanceOK)
+   bool stopTickAligned = (tick > 0.0 && sl > 0.0 &&
+                           MathAbs(sl / tick - MathRound(sl / tick)) <= 1e-6);
+   PrintFormat("RECOVERED_POSITION_CHECK | ticket=%I64u | snapshot_ok=%s | volume_ok=%s | price_ok=%s | stop_side_ok=%s | stop_tick_aligned=%s",
+               ticket, snapshotOK ? "true" : "false", volumeOK ? "true" : "false",
+               priceOK ? "true" : "false", stopSideOK ? "true" : "false",
+               stopTickAligned ? "true" : "false");
+   if(snapshotOK && volumeOK && priceOK && stopSideOK && stopTickAligned)
      {
       PrintFormat("RECOVERED_POSITION_VALIDATED | ticket=%I64u", ticket);
       return true;
@@ -482,6 +521,7 @@ bool ValidateConfirmedPosition(const ulong ticket)
      }
 
    PrintFormat("ENTRY_CONFIRMATION_FULLY_VALIDATED | ticket=%I64u", ticket);
+   SaveActivePositionSnapshot(ticket);
    ClearPendingRuntimeState();
    return true;
   }
@@ -866,6 +906,11 @@ int OnInit()
      }
    else if(pendingEntryConfirmation)
       Print("INIT_PENDING_ENTRY_RESTORED | will reconcile before any new entry");
+   else if(owned == 0 && activePositionSnapshot)
+     {
+      Print("INIT_NO_OWNED_POSITION | clearing stale active-position snapshot");
+      ClearActivePositionSnapshot();
+     }
 
    if(HasForeignPositionOnSymbol())
      {
