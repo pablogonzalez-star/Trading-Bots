@@ -1,0 +1,1278 @@
+//+------------------------------------------------------------------+
+//|                                      TrendFollowerEA_v1.06.mq5   |
+//| Technical reliability update of v1.00.                            |
+//| Strategy rules and input defaults intentionally preserved.       |
+//| DEMO / Strategy Tester only until independently validated.       |
+//+------------------------------------------------------------------+
+#property copyright "Educational"
+#property version   "1.06"
+#property strict
+
+#include <Trade/Trade.mqh>
+
+//--- Strategy: unchanged from v1.00
+input group "Estrategia"
+input int    InpDonchianPeriod = 20;
+input int    InpEmaPeriod      = 200;
+input int    InpAdxPeriod      = 14;
+input double InpAdxMin         = 20.0;
+input int    InpAtrPeriod      = 14;
+input double InpAtrStopMult    = 2.0;
+input double InpAtrTrailMult   = 3.0;
+
+//--- Risk: unchanged from v1.00
+input group "Riesgo"
+input double InpRiskPercent    = 1.0;
+input double InpMaxDrawdownPct = 15.0;
+input int    InpMaxSpread      = 30;
+input ulong  InpMagic          = 20260101;
+
+//--- Runtime state
+CTrade   trade;
+int      hEma = INVALID_HANDLE;
+int      hAdx = INVALID_HANDLE;
+int      hAtr = INVALID_HANDLE;
+datetime lastBarTime = 0;
+double   peakEquity = 0.0;
+bool     pendingEntryConfirmation = false;
+datetime pendingEntryTime = 0;
+bool     emergencyLock = false;
+bool     pendingLogIssued = false;
+ENUM_ORDER_TYPE pendingOrderType = ORDER_TYPE_BUY;
+double   pendingRequestedVolume = 0.0;
+double   pendingRequestedEntry = 0.0;
+double   pendingReportedFillPrice = 0.0;
+double   pendingRequestedSL = 0.0;
+ulong    pendingOrderTicket = 0;
+ulong    pendingDealTicket = 0;
+enum DD_STATE { DD_NORMAL=0, DD_BLOCKED=1, DD_RECOVERED=2 };
+DD_STATE drawdownState = DD_NORMAL;
+string   peakVariableName = "";
+string   stateVariablePrefix = "";
+bool     activePositionSnapshot = false;
+bool     runtimeStateCorrupt = false;
+ulong    activePositionTicket = 0;
+ENUM_POSITION_TYPE activePositionType = POSITION_TYPE_BUY;
+double   activePositionVolume = 0.0;
+double   activePositionEntry = 0.0;
+double   activePositionSL = 0.0;
+
+//+------------------------------------------------------------------+
+//| Utility: stable hash for a terminal Global Variable key          |
+//+------------------------------------------------------------------+
+uint HashString(const string value)
+  {
+   uint hash = 2166136261;
+   for(int i = 0; i < StringLen(value); i++)
+     {
+      hash ^= (uint)StringGetCharacter(value, i);
+      hash *= 16777619;
+     }
+   return hash;
+  }
+
+//+------------------------------------------------------------------+
+string BuildPeakVariableName()
+  {
+   string identity = StringFormat("%I64d|%s|%s|%d|%I64u|%s",
+                                  AccountInfoInteger(ACCOUNT_LOGIN),
+                                  AccountInfoString(ACCOUNT_SERVER),
+                                  _Symbol,
+                                  (int)_Period,
+                                  InpMagic,
+                                  MQLInfoInteger(MQL_TESTER) ? "TESTER" : "TERMINAL");
+   // Keep the peak-equity namespace compatible with v1.03 so an upgrade
+   // cannot reset the historical drawdown reference.
+   return "TF103_PEAK_" + StringFormat("%08X", HashString(identity));
+  }
+
+//+------------------------------------------------------------------+
+double NormalizePriceToTick(const double price)
+  {
+   double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   if(tickSize <= 0.0) return 0.0;
+   double normalized = MathRound(price / tickSize) * tickSize;
+   return NormalizeDouble(normalized, _Digits);
+  }
+
+//+------------------------------------------------------------------+
+int VolumeDigits(const double step)
+  {
+   for(int digits = 0; digits <= 8; digits++)
+      if(MathAbs(step - NormalizeDouble(step, digits)) < 1e-10)
+         return digits;
+   return 8;
+  }
+
+//+------------------------------------------------------------------+
+bool IsAcceptedRetcode(const uint retcode)
+  {
+   return (retcode == TRADE_RETCODE_DONE ||
+           retcode == TRADE_RETCODE_DONE_PARTIAL ||
+           retcode == TRADE_RETCODE_PLACED ||
+           retcode == TRADE_RETCODE_NO_CHANGES);
+  }
+
+//+------------------------------------------------------------------+
+void LogTradeResult(const string action, const bool localResult)
+  {
+   PrintFormat("%s | local=%s | retcode=%u | %s | order=%I64u | deal=%I64u | price=%.*f | volume=%.8f",
+               action,
+               localResult ? "true" : "false",
+               trade.ResultRetcode(),
+               trade.ResultRetcodeDescription(),
+               trade.ResultOrder(),
+               trade.ResultDeal(),
+               _Digits,
+               trade.ResultPrice(),
+               trade.ResultVolume());
+  }
+
+
+string StateKey(const string suffix)
+  {
+   return stateVariablePrefix + suffix;
+  }
+
+bool SetStateValue(const string suffix, const double value)
+  {
+   return GlobalVariableSet(StateKey(suffix), value);
+  }
+
+bool SaveTicket(const string key, const ulong value)
+  {
+   uint low = (uint)(value & 0xFFFFFFFF);
+   uint high = (uint)(value >> 32);
+   return SetStateValue(key + "_LO", (double)low) &&
+          SetStateValue(key + "_HI", (double)high);
+  }
+
+// Global Variables are doubles; split tickets into two exact 32-bit parts.
+bool LoadTicket(const string key, ulong &value)
+  {
+   if(!GlobalVariableCheck(StateKey(key + "_LO")) ||
+      !GlobalVariableCheck(StateKey(key + "_HI"))) return false;
+   ulong low = (ulong)GlobalVariableGet(StateKey(key + "_LO"));
+   ulong high = (ulong)GlobalVariableGet(StateKey(key + "_HI"));
+   value = ((ulong)high << 32) | low;
+   return true;
+  }
+
+void SaveRuntimeState()
+  {
+   if(MQLInfoInteger(MQL_TESTER) || stateVariablePrefix == "") return;
+
+   // Publish an incomplete marker before changing any other field.
+   bool ok = SetStateValue("COMMIT", 0.0);
+   if(!GlobalVariablesFlush()) ok = false;
+
+   ok = SetStateValue("VERSION", 1.0) && ok;
+   ok = SetStateValue("PENDING", pendingEntryConfirmation ? 1.0 : 0.0) && ok;
+   ok = SetStateValue("EMERGENCY", emergencyLock ? 1.0 : 0.0) && ok;
+   ok = SetStateValue("TIME", (double)pendingEntryTime) && ok;
+   ok = SaveTicket("ORDER", pendingOrderTicket) && ok;
+   ok = SaveTicket("DEAL", pendingDealTicket) && ok;
+   ok = SetStateValue("TYPE", (double)pendingOrderType) && ok;
+   ok = SetStateValue("VOLUME", pendingRequestedVolume) && ok;
+   ok = SetStateValue("ENTRY", pendingRequestedEntry) && ok;
+   ok = SetStateValue("FILL", pendingReportedFillPrice) && ok;
+   ok = SetStateValue("SL", pendingRequestedSL) && ok;
+   ok = SetStateValue("ACTIVE", activePositionSnapshot ? 1.0 : 0.0) && ok;
+   ok = SaveTicket("ACTICKET", activePositionTicket) && ok;
+   ok = SetStateValue("ACTYPE", (double)activePositionType) && ok;
+   ok = SetStateValue("ACVOL", activePositionVolume) && ok;
+   ok = SetStateValue("ACENTRY", activePositionEntry) && ok;
+   ok = SetStateValue("ACSL", activePositionSL) && ok;
+
+   if(!ok || !SetStateValue("COMMIT", 1.0) || !GlobalVariablesFlush())
+     {
+      runtimeStateCorrupt = true;
+      emergencyLock = true;
+      SetStateValue("COMMIT", 0.0);
+      GlobalVariablesFlush();
+      Print("RUNTIME_STATE_WRITE_FAILED | state left uncommitted; emergency lock enabled");
+     }
+  }
+
+void LoadRuntimeState()
+  {
+   if(MQLInfoInteger(MQL_TESTER)) return;
+   bool hasVersion = GlobalVariableCheck(StateKey("VERSION"));
+   bool hasCommit = GlobalVariableCheck(StateKey("COMMIT"));
+   if(!hasVersion && !hasCommit) return;
+   if(!hasVersion || !hasCommit || GlobalVariableGet(StateKey("VERSION")) != 1.0 ||
+      GlobalVariableGet(StateKey("COMMIT")) != 1.0)
+     {
+      runtimeStateCorrupt = true;
+      emergencyLock = true;
+      Print("RUNTIME_STATE_CORRUPT | incomplete or invalid persistent state; emergency lock enabled");
+      return;
+     }
+   if(!GlobalVariableCheck(StateKey("PENDING")))
+     {
+      runtimeStateCorrupt = true;
+      emergencyLock = true;
+      Print("RUNTIME_STATE_CORRUPT | mandatory fields missing; emergency lock enabled");
+      return;
+     }
+   if(!GlobalVariableCheck(StateKey("EMERGENCY")) ||
+      !GlobalVariableCheck(StateKey("TIME")) ||
+      !GlobalVariableCheck(StateKey("TYPE")) ||
+      !GlobalVariableCheck(StateKey("VOLUME")) ||
+      !GlobalVariableCheck(StateKey("ENTRY")) ||
+      !GlobalVariableCheck(StateKey("FILL")) ||
+      !GlobalVariableCheck(StateKey("SL")) ||
+      !GlobalVariableCheck(StateKey("ACTIVE")) ||
+      !GlobalVariableCheck(StateKey("ACTYPE")) ||
+      !GlobalVariableCheck(StateKey("ACVOL")) ||
+      !GlobalVariableCheck(StateKey("ACENTRY")) ||
+      !GlobalVariableCheck(StateKey("ACSL")))
+     {
+      runtimeStateCorrupt = true;
+      emergencyLock = true;
+      Print("RUNTIME_STATE_CORRUPT | complete field set missing; emergency lock enabled");
+      return;
+     }
+   pendingEntryConfirmation = (GlobalVariableGet(StateKey("PENDING")) > 0.5);
+   emergencyLock = (GlobalVariableCheck(StateKey("EMERGENCY")) && GlobalVariableGet(StateKey("EMERGENCY")) > 0.5);
+   pendingEntryTime = (datetime)GlobalVariableGet(StateKey("TIME"));
+   if(!LoadTicket("ORDER", pendingOrderTicket) || !LoadTicket("DEAL", pendingDealTicket))
+     {
+      runtimeStateCorrupt = true;
+      emergencyLock = true;
+      Print("RUNTIME_STATE_CORRUPT | ticket fields missing; emergency lock enabled");
+      return;
+     }
+   pendingOrderType = (ENUM_ORDER_TYPE)(int)GlobalVariableGet(StateKey("TYPE"));
+   pendingRequestedVolume = GlobalVariableGet(StateKey("VOLUME"));
+   pendingRequestedEntry = GlobalVariableGet(StateKey("ENTRY"));
+   pendingReportedFillPrice = GlobalVariableGet(StateKey("FILL"));
+   pendingRequestedSL = GlobalVariableGet(StateKey("SL"));
+   activePositionSnapshot = (GlobalVariableGet(StateKey("ACTIVE")) > 0.5);
+   if(!LoadTicket("ACTICKET", activePositionTicket))
+     {
+      runtimeStateCorrupt = true;
+      emergencyLock = true;
+      Print("RUNTIME_STATE_CORRUPT | active position ticket fields missing; emergency lock enabled");
+      return;
+     }
+   activePositionType = (ENUM_POSITION_TYPE)(int)GlobalVariableGet(StateKey("ACTYPE"));
+   activePositionVolume = GlobalVariableGet(StateKey("ACVOL"));
+   activePositionEntry = GlobalVariableGet(StateKey("ACENTRY"));
+   activePositionSL = GlobalVariableGet(StateKey("ACSL"));
+   PrintFormat("RUNTIME_STATE_RECOVERED | pending=%s | emergency_lock=%s | order=%I64u | deal=%I64u",
+               pendingEntryConfirmation ? "true" : "false", emergencyLock ? "true" : "false",
+               pendingOrderTicket, pendingDealTicket);
+  }
+
+void ClearPendingRuntimeState()
+  {
+   pendingEntryConfirmation = false;
+   pendingEntryTime = 0;
+   pendingOrderTicket = 0;
+   pendingDealTicket = 0;
+   pendingRequestedVolume = 0.0;
+   pendingRequestedEntry = 0.0;
+   pendingReportedFillPrice = 0.0;
+   pendingRequestedSL = 0.0;
+   pendingLogIssued = false;
+   SaveRuntimeState();
+  }
+
+void SaveActivePositionSnapshot(const ulong ticket)
+  {
+   if(!PositionSelectByTicket(ticket)) return;
+   activePositionSnapshot = true;
+   activePositionTicket = ticket;
+   activePositionType = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+   activePositionVolume = PositionGetDouble(POSITION_VOLUME);
+   activePositionEntry = PositionGetDouble(POSITION_PRICE_OPEN);
+   activePositionSL = PositionGetDouble(POSITION_SL);
+   SaveRuntimeState();
+   PrintFormat("ACTIVE_POSITION_SNAPSHOT_SAVED | ticket=%I64u | type=%s | volume=%.8f | entry=%.*f | SL=%.*f",
+               ticket, activePositionType == POSITION_TYPE_BUY ? "BUY" : "SELL",
+               activePositionVolume, _Digits, activePositionEntry, _Digits, activePositionSL);
+  }
+
+void ClearActivePositionSnapshot()
+  {
+   activePositionSnapshot = false;
+   activePositionTicket = 0;
+   activePositionVolume = 0.0;
+   activePositionEntry = 0.0;
+   activePositionSL = 0.0;
+   SaveRuntimeState();
+  }
+
+void SetEmergencyLock(const bool locked)
+  {
+   emergencyLock = locked;
+   SaveRuntimeState();
+   if(locked) Print("EMERGENCY_LOCK_PERSISTED | manual review required");
+  }
+
+bool ExistingStopValid(const ENUM_POSITION_TYPE type, const double sl,
+                       const double bid, const double ask)
+  {
+   double tick = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   if(tick <= 0.0 || sl <= 0.0) return false;
+   if(MathAbs(sl / tick - MathRound(sl / tick)) > 1e-6) return false;
+   return ((type == POSITION_TYPE_BUY && sl < bid) ||
+           (type == POSITION_TYPE_SELL && sl > ask));
+  }
+
+bool IsMoreProtectiveSL(const ENUM_POSITION_TYPE type, const double candidate,
+                        const double current)
+  {
+   if(candidate <= 0.0) return false;
+   if(current <= 0.0) return true;
+   return (type == POSITION_TYPE_BUY ? candidate > current : candidate < current);
+  }
+
+bool ValidateRecoveredPosition(const ulong ticket)
+  {
+   if(!PositionSelectByTicket(ticket)) return false;
+   ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+   double volume = PositionGetDouble(POSITION_VOLUME);
+   double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+   double sl = PositionGetDouble(POSITION_SL);
+   double step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   double tick = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   bool volumeOK = (step > 0.0 && volume >= SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN) &&
+                    volume <= SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX) &&
+                    MathAbs(volume / step - MathRound(volume / step)) <= 1e-6);
+   bool identityOK = (PositionGetString(POSITION_SYMBOL) == _Symbol &&
+                      (ulong)PositionGetInteger(POSITION_MAGIC) == InpMagic);
+   bool priceOK = (openPrice > 0.0 && MathIsValidNumber(openPrice));
+   bool snapshotOK = (activePositionSnapshot && ticket == activePositionTicket &&
+                      type == activePositionType &&
+                      MathAbs(volume - activePositionVolume) <= step * 0.5 &&
+                      tick > 0.0 && MathAbs(openPrice - activePositionEntry) <= tick * 0.5);
+   bool stopExistingOK = ExistingStopValid(type, sl, bid, ask);
+   bool stopNotWorseOK = (activePositionSnapshot && activePositionSL > 0.0 &&
+                          (MathAbs(sl - activePositionSL) <= tick * 0.5 ||
+                           IsMoreProtectiveSL(type, sl, activePositionSL)));
+   PrintFormat("RECOVERED_POSITION_CHECK | ticket=%I64u | identity_ok=%s | snapshot_ok=%s | volume_ok=%s | price_ok=%s | stop_existing_ok=%s | stop_not_worse_ok=%s",
+               ticket, identityOK ? "true" : "false", snapshotOK ? "true" : "false", volumeOK ? "true" : "false",
+               priceOK ? "true" : "false", stopExistingOK ? "true" : "false",
+               stopNotWorseOK ? "true" : "false");
+   if(identityOK && snapshotOK && volumeOK && priceOK && stopExistingOK && stopNotWorseOK)
+     {
+      PrintFormat("RECOVERED_POSITION_VALIDATED | ticket=%I64u", ticket);
+      // If the live SL is more protective, make that the new recovery baseline.
+      SaveActivePositionSnapshot(ticket);
+      return true;
+     }
+   if(sl <= 0.0)
+     {
+      PrintFormat("RECOVERED_UNPROTECTED_POSITION_CLOSE | ticket=%I64u", ticket);
+      bool closeLocal = trade.PositionClose(ticket);
+      LogTradeResult("RECOVERED_UNPROTECTED_CLOSE_RESULT", closeLocal);
+      if(!PositionSelectByTicket(ticket))
+        {
+         PrintFormat("RECOVERED_UNPROTECTED_CLOSE_CONFIRMED | ticket=%I64u", ticket);
+         ClearActivePositionSnapshot();
+        }
+      else
+         PrintFormat("CRITICAL_RECOVERED_POSITION_STILL_OPEN | ticket=%I64u", ticket);
+     }
+   SetEmergencyLock(true);
+   return false;
+  }
+
+//+------------------------------------------------------------------+
+//| Peak equity persistence: tester state is isolated per run.       |
+//+------------------------------------------------------------------+
+void LoadPeakEquity()
+  {
+   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   if(MQLInfoInteger(MQL_TESTER))
+     {
+      peakEquity = equity;
+      PrintFormat("DD_INIT | TESTER isolated run | initial equity=%.2f", equity);
+      return;
+     }
+
+   peakVariableName = BuildPeakVariableName();
+   if(GlobalVariableCheck(peakVariableName))
+     {
+      peakEquity = GlobalVariableGet(peakVariableName);
+      if(peakEquity < equity) peakEquity = equity;
+     }
+   else
+      peakEquity = equity;
+
+   GlobalVariableSet(peakVariableName, peakEquity);
+   PrintFormat("DD_INIT | persistent key=%s | equity=%.2f | peak=%.2f",
+               peakVariableName, equity, peakEquity);
+  }
+
+//+------------------------------------------------------------------+
+void UpdatePeakEquity()
+  {
+   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   if(equity <= 0.0 || !MathIsValidNumber(equity)) return;
+
+   if(equity > peakEquity)
+     {
+      peakEquity = equity;
+      if(!MQLInfoInteger(MQL_TESTER) && peakVariableName != "")
+         GlobalVariableSet(peakVariableName, peakEquity);
+      if(!MQLInfoInteger(MQL_TESTER)) GlobalVariablesFlush();
+     }
+  }
+
+//+------------------------------------------------------------------+
+void UpdateDrawdownState()
+  {
+   double ddPct = CurrentDrawdownPct();
+   if(ddPct >= InpMaxDrawdownPct)
+     {
+      if(drawdownState != DD_BLOCKED)
+         PrintFormat("DRAWDOWN_TRANSITION | state=BLOCKED | dd=%.4f%% | limit=%.4f%%", ddPct, InpMaxDrawdownPct);
+      drawdownState = DD_BLOCKED;
+     }
+   else if(drawdownState == DD_BLOCKED)
+     {
+      drawdownState = DD_RECOVERED;
+      PrintFormat("DRAWDOWN_TRANSITION | state=RECOVERED | dd=%.4f%% | limit=%.4f%%", ddPct, InpMaxDrawdownPct);
+     }
+  }
+
+double CurrentDrawdownPct()
+  {
+   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   if(peakEquity <= 0.0) return 0.0;
+   return MathMax(0.0, (peakEquity - equity) / peakEquity * 100.0);
+  }
+
+//+------------------------------------------------------------------+
+//| Count positions owned by this EA on this symbol.                 |
+//+------------------------------------------------------------------+
+int GetOwnedPositions(ulong &ticket, ENUM_POSITION_TYPE &type)
+  {
+   int count = 0;
+   ticket = 0;
+   type = (ENUM_POSITION_TYPE)-1;
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong tk = PositionGetTicket(i);
+      if(tk == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) == _Symbol &&
+         (ulong)PositionGetInteger(POSITION_MAGIC) == InpMagic)
+        {
+         count++;
+         if(count == 1)
+           {
+            ticket = tk;
+            type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+           }
+        }
+     }
+   return count;
+  }
+
+//+------------------------------------------------------------------+
+bool HasForeignPositionOnSymbol()
+  {
+   // In netting mode, a symbol position can be shared/merged. Do not
+   // interfere with a position that is not identified as ours.
+   if((ENUM_ACCOUNT_MARGIN_MODE)AccountInfoInteger(ACCOUNT_MARGIN_MODE) ==
+      ACCOUNT_MARGIN_MODE_RETAIL_HEDGING)
+      return false;
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong tk = PositionGetTicket(i);
+      if(tk == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) == _Symbol &&
+         (ulong)PositionGetInteger(POSITION_MAGIC) != InpMagic)
+         return true;
+     }
+   return false;
+  }
+
+//+------------------------------------------------------------------+
+bool GetValue(const int handle, const int buffer, const int shift, double &value)
+  {
+   if(handle == INVALID_HANDLE || BarsCalculated(handle) <= shift)
+      return false;
+
+   double data[1];
+   ResetLastError();
+   if(CopyBuffer(handle, buffer, shift, 1, data) != 1)
+     {
+      PrintFormat("INDICATOR_DATA_NOT_READY | handle=%d buffer=%d shift=%d error=%d",
+                  handle, buffer, shift, GetLastError());
+      return false;
+     }
+
+   if(!MathIsValidNumber(data[0]) || data[0] == EMPTY_VALUE)
+      return false;
+
+   value = data[0];
+   return true;
+  }
+
+//+------------------------------------------------------------------+
+bool TradingEnvironmentAllowed()
+  {
+   if(!TerminalInfoInteger(TERMINAL_CONNECTED)) return false;
+   if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED)) return false;
+   if(!MQLInfoInteger(MQL_TRADE_ALLOWED)) return false;
+
+   long mode = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_MODE);
+   if(mode == SYMBOL_TRADE_MODE_DISABLED || mode == SYMBOL_TRADE_MODE_CLOSEONLY)
+      return false;
+   return true;
+  }
+
+//+------------------------------------------------------------------+
+bool TradingAllowed()
+  {
+   UpdatePeakEquity();
+
+   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   double ddPct = CurrentDrawdownPct();
+   double ddMoney = MathMax(0.0, peakEquity - equity);
+
+   Comment("TrendFollower v1.06 | Equity: ", DoubleToString(equity, 2),
+           " | Peak: ", DoubleToString(peakEquity, 2),
+           " | DD: ", DoubleToString(ddPct, 2), "%");
+
+   UpdateDrawdownState();
+   if(drawdownState == DD_BLOCKED) return false;
+
+   if(!TradingEnvironmentAllowed())
+     {
+      Print("ENTRY_BLOCKED_TRADING_ENVIRONMENT");
+      return false;
+     }
+
+   if(InpMaxSpread > 0)
+     {
+      long spread = SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
+      if(spread > InpMaxSpread)
+        {
+         PrintFormat("ENTRY_BLOCKED_SPREAD | spread=%d points | max=%d",
+                     (int)spread, InpMaxSpread);
+         return false;
+        }
+     }
+   return true;
+  }
+
+//+------------------------------------------------------------------+
+//| Validate the live position against the accepted entry request.   |
+//+------------------------------------------------------------------+
+bool ValidateConfirmedPosition(const ulong ticket)
+  {
+   if(!PositionSelectByTicket(ticket)) return false;
+   ENUM_POSITION_TYPE actualType = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+   ENUM_POSITION_TYPE expectedType = (pendingOrderType == ORDER_TYPE_BUY ? POSITION_TYPE_BUY : POSITION_TYPE_SELL);
+   double actualVolume = PositionGetDouble(POSITION_VOLUME);
+   double actualPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+   double actualSL = PositionGetDouble(POSITION_SL);
+   double step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   double tick = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   bool sideOK = (actualType == expectedType);
+   bool volumeOK = (step > 0.0 && actualVolume >= SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN) &&
+                    actualVolume <= pendingRequestedVolume + step * 0.5 &&
+                    MathAbs(actualVolume / step - MathRound(actualVolume / step)) <= 1e-6);
+   double referencePrice = (pendingReportedFillPrice > 0.0 ? pendingReportedFillPrice : pendingRequestedEntry);
+   double maxPriceDeviation = (pendingReportedFillPrice > 0.0 ? tick * 2.0 : 20.0 * _Point + (double)SymbolInfoInteger(_Symbol, SYMBOL_SPREAD) * _Point);
+   bool priceOK = (actualPrice > 0.0 && MathIsValidNumber(actualPrice) && referencePrice > 0.0 &&
+                   MathAbs(actualPrice - referencePrice) <= maxPriceDeviation);
+   bool stopOK = (tick > 0.0 && actualSL > 0.0 && MathAbs(actualSL - pendingRequestedSL) <= tick * 0.5);
+
+   PrintFormat("ENTRY_CONFIRM_CHECK | ticket=%I64u | side_ok=%s | volume_ok=%s | price_ok=%s | sl_ok=%s | actual_volume=%.8f | requested_volume=%.8f | open=%.*f | requested_entry=%.*f | SL=%.*f | requested_SL=%.*f",
+               ticket, sideOK ? "true" : "false", volumeOK ? "true" : "false",
+               priceOK ? "true" : "false", stopOK ? "true" : "false",
+               actualVolume, pendingRequestedVolume, _Digits, actualPrice,
+               _Digits, pendingRequestedEntry, _Digits, actualSL, _Digits, pendingRequestedSL);
+
+   if(!sideOK || !volumeOK || !priceOK)
+     {
+      PrintFormat("ENTRY_CONFIRMATION_FATAL_MISMATCH | ticket=%I64u | attempting emergency close", ticket);
+      bool mismatchCloseLocal = trade.PositionClose(ticket);
+      LogTradeResult("ENTRY_MISMATCH_CLOSE_RESULT", mismatchCloseLocal);
+      if(!PositionSelectByTicket(ticket))
+        {
+         PrintFormat("ENTRY_MISMATCH_CLOSE_CONFIRMED | ticket=%I64u", ticket);
+         ClearActivePositionSnapshot();
+        }
+      else
+         PrintFormat("ENTRY_MISMATCH_POSITION_STILL_OPEN | ticket=%I64u", ticket);
+      SetEmergencyLock(true);
+      return false;
+     }
+
+   if(!stopOK)
+     {
+      double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+      if(ValidateStop(pendingOrderType, pendingRequestedSL, bid, ask))
+        {
+         double tp = PositionGetDouble(POSITION_TP);
+         bool modifyLocal = trade.PositionModify(ticket, pendingRequestedSL, tp);
+         LogTradeResult("EMERGENCY_SL_RESTORE_REQUEST", modifyLocal);
+         if(modifyLocal && IsAcceptedRetcode(trade.ResultRetcode()) && PositionSelectByTicket(ticket))
+           {
+            double restoredSL = PositionGetDouble(POSITION_SL);
+            stopOK = (tick > 0.0 && restoredSL > 0.0 && MathAbs(restoredSL - pendingRequestedSL) <= tick * 0.5);
+           }
+        }
+     }
+
+   if(!stopOK)
+     {
+      PrintFormat("UNPROTECTED_POSITION_EMERGENCY_CLOSE | ticket=%I64u", ticket);
+      bool closeLocal = trade.PositionClose(ticket);
+      LogTradeResult("UNPROTECTED_POSITION_CLOSE_RESULT", closeLocal);
+      if(!PositionSelectByTicket(ticket))
+        {
+         PrintFormat("UNPROTECTED_POSITION_CLOSE_CONFIRMED | ticket=%I64u", ticket);
+         ClearActivePositionSnapshot();
+        }
+      else
+         PrintFormat("CRITICAL_POSITION_STILL_OPEN_WITHOUT_CONFIRMED_SL | ticket=%I64u | emergency lock enabled", ticket);
+      SetEmergencyLock(true);
+      return false;
+     }
+
+   PrintFormat("ENTRY_CONFIRMATION_FULLY_VALIDATED | ticket=%I64u", ticket);
+   SaveActivePositionSnapshot(ticket);
+   ClearPendingRuntimeState();
+   return true;
+  }
+
+//+------------------------------------------------------------------+
+//| Reconcile an accepted request; never resend an uncertain order.  |
+//+------------------------------------------------------------------+
+void ManageEmergencyPosition()
+  {
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || PositionGetString(POSITION_SYMBOL) != _Symbol ||
+         (ulong)PositionGetInteger(POSITION_MAGIC) != InpMagic) continue;
+
+      ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+      double currentSL = PositionGetDouble(POSITION_SL);
+      bool currentSLValid = ExistingStopValid(type, currentSL, bid, ask);
+      bool snapshotMismatch = (activePositionSnapshot && activePositionSL > 0.0 &&
+                               MathAbs(currentSL - activePositionSL) > SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE) * 0.5);
+
+      // Never replace a live SL with an older, less protective snapshot.
+      if(snapshotMismatch && currentSLValid && !IsMoreProtectiveSL(type, activePositionSL, currentSL))
+        {
+         SaveActivePositionSnapshot(ticket);
+         continue;
+        }
+
+      ENUM_ORDER_TYPE orderType = (type == POSITION_TYPE_BUY ? ORDER_TYPE_BUY : ORDER_TYPE_SELL);
+      if((!currentSLValid || snapshotMismatch) && activePositionSnapshot && activePositionSL > 0.0 &&
+         IsMoreProtectiveSL(type, activePositionSL, currentSL) &&
+         ValidateStop(orderType, activePositionSL, bid, ask))
+        {
+         bool modifyLocal = trade.PositionModify(ticket, activePositionSL, PositionGetDouble(POSITION_TP));
+         LogTradeResult("EMERGENCY_RECOVERY_SL_RESTORE", modifyLocal);
+         if(modifyLocal && IsAcceptedRetcode(trade.ResultRetcode()) && PositionSelectByTicket(ticket))
+           {
+            double restoredSL = PositionGetDouble(POSITION_SL);
+            double tick = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+            if(tick > 0.0 && MathAbs(restoredSL - activePositionSL) <= tick * 0.5)
+              {
+               SaveActivePositionSnapshot(ticket);
+               continue;
+              }
+           }
+        }
+
+      if(currentSLValid) continue;
+
+      PrintFormat("EMERGENCY_POSITION_CLOSE_RETRY | ticket=%I64u | sl=%.*f", ticket, _Digits, currentSL);
+      bool closeLocal = trade.PositionClose(ticket);
+      LogTradeResult("EMERGENCY_POSITION_CLOSE_RETRY_RESULT", closeLocal);
+      if(!PositionSelectByTicket(ticket))
+        {
+         PrintFormat("EMERGENCY_POSITION_CLOSE_RETRY_CONFIRMED | ticket=%I64u", ticket);
+         if(activePositionTicket == ticket) ClearActivePositionSnapshot();
+        }
+     }
+  }
+
+void ReconcilePendingEntry()
+  {
+   ulong ticket = 0;
+   ENUM_POSITION_TYPE type;
+   int count = GetOwnedPositions(ticket, type);
+   bool activeOrderFound = false;
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+     {
+      ulong orderTicket = OrderGetTicket(i);
+      if(orderTicket == 0) continue;
+      if(OrderGetString(ORDER_SYMBOL) == _Symbol && (ulong)OrderGetInteger(ORDER_MAGIC) == InpMagic)
+        { activeOrderFound = true; break; }
+     }
+   if(count == 1 && activeOrderFound)
+     {
+      if(pendingEntryTime > 0 && (TimeCurrent() - pendingEntryTime) >= 30)
+         SetEmergencyLock(true);
+      if(!pendingLogIssued) Print("PENDING_ENTRY_POSITION_WITH_ACTIVE_ORDER | waiting for complete execution; no resend");
+      pendingLogIssued = true;
+      return;
+     }
+   if(count == 1)
+     {
+      ValidateConfirmedPosition(ticket);
+      return;
+     }
+   if(count > 1)
+     {
+      SetEmergencyLock(true);
+      PrintFormat("PENDING_ENTRY_MULTIPLE_POSITIONS | count=%d | emergency lock enabled", count);
+      return;
+     }
+
+   int timeoutSeconds = 30;
+   activeOrderFound = false;
+   for(int j = OrdersTotal() - 1; j >= 0; j--)
+     {
+      ulong orderTicket = OrderGetTicket(j);
+      if(orderTicket == 0) continue;
+      if(OrderGetString(ORDER_SYMBOL) == _Symbol && (ulong)OrderGetInteger(ORDER_MAGIC) == InpMagic)
+         activeOrderFound = true;
+     }
+   if(activeOrderFound)
+     {
+      if(pendingEntryTime > 0 && (TimeCurrent() - pendingEntryTime) >= timeoutSeconds)
+        {
+         SetEmergencyLock(true);
+         if(!pendingLogIssued)
+            PrintFormat("PENDING_ACTIVE_ORDER_TIMEOUT | seconds=%d | active order remains; no cancel or resend; manual reconciliation required", timeoutSeconds);
+         pendingLogIssued = true;
+        }
+      else if(!pendingLogIssued)
+        {
+         Print("PENDING_ENTRY_ACTIVE_ORDER | waiting for terminal state; no resend");
+         pendingLogIssued = true;
+        }
+      return;
+     }
+
+   if(pendingEntryTime == 0 || (TimeCurrent() - pendingEntryTime) < timeoutSeconds) return;
+
+   bool historyEvidence = false;
+   if(HistorySelect(pendingEntryTime - 120, TimeCurrent() + 60))
+     {
+      if(pendingOrderTicket > 0 && HistoryOrderSelect(pendingOrderTicket)) historyEvidence = true;
+      if(pendingDealTicket > 0 && HistoryDealSelect(pendingDealTicket)) historyEvidence = true;
+     }
+   if(historyEvidence)
+     {
+      PrintFormat("PENDING_ENTRY_RESOLVED_NO_OPEN_POSITION | order=%I64u | deal=%I64u | no automatic resend",
+                  pendingOrderTicket, pendingDealTicket);
+      ClearPendingRuntimeState();
+      return;
+     }
+
+   SetEmergencyLock(true);
+   if(!pendingLogIssued)
+     {
+      PrintFormat("PENDING_ENTRY_UNRESOLVED_AFTER_TIMEOUT | seconds=%d | order=%I64u | deal=%I64u | emergency lock enabled; manual reconciliation required",
+                  timeoutSeconds, pendingOrderTicket, pendingDealTicket);
+      pendingLogIssued = true;
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Validate stop direction and broker distance constraints.         |
+//+------------------------------------------------------------------+
+bool ValidateStop(const ENUM_ORDER_TYPE orderType, const double sl,
+                  const double bid, const double ask)
+  {
+   double point = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
+   double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   if(point <= 0.0 || tickSize <= 0.0 || sl <= 0.0) return false;
+
+   long stopsLevel = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
+   long freezeLevel = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_FREEZE_LEVEL);
+   double minDistance = (double)MathMax(stopsLevel, freezeLevel) * point;
+
+   if(MathAbs(sl / tickSize - MathRound(sl / tickSize)) > 1e-6)
+     {
+      PrintFormat("STOP_REJECTED_TICK_ALIGNMENT | sl=%.*f tick=%.10f",
+                  _Digits, sl, tickSize);
+      return false;
+     }
+
+   if(orderType == ORDER_TYPE_BUY)
+     {
+      if(sl >= bid || (bid - sl) < minDistance)
+        {
+         PrintFormat("STOP_REJECTED_BUY | SL=%.*f Bid=%.*f min_distance=%.*f",
+                     _Digits, sl, _Digits, bid, _Digits, minDistance);
+         return false;
+        }
+     }
+   else if(orderType == ORDER_TYPE_SELL)
+     {
+      if(sl <= ask || (sl - ask) < minDistance)
+        {
+         PrintFormat("STOP_REJECTED_SELL | SL=%.*f Ask=%.*f min_distance=%.*f",
+                     _Digits, sl, _Digits, ask, _Digits, minDistance);
+         return false;
+        }
+     }
+   return true;
+  }
+
+//+------------------------------------------------------------------+
+//| Calculate lots using broker profit calculation at normalized SL. |
+//+------------------------------------------------------------------+
+double CalcLots(const ENUM_ORDER_TYPE orderType, const double entry,
+                const double sl, double &riskMoney, double &riskPerLot)
+  {
+   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   riskMoney = equity * InpRiskPercent / 100.0;
+   riskPerLot = 0.0;
+
+   double profit = 0.0;
+   if(!OrderCalcProfit(orderType, _Symbol, 1.0, entry, sl, profit))
+     {
+      PrintFormat("LOT_CALC_FAILED_ORDERCALCPROFIT | error=%d", GetLastError());
+      return 0.0;
+     }
+
+   riskPerLot = MathAbs(profit);
+   if(riskPerLot <= 0.0 || riskMoney <= 0.0) return 0.0;
+
+   double rawLots = riskMoney / riskPerLot;
+   double step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   double minLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double maxLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   if(step <= 0.0 || minLot <= 0.0 || maxLot < minLot) return 0.0;
+
+   double lots = MathFloor((rawLots + 1e-12) / step) * step;
+   lots = NormalizeDouble(lots, VolumeDigits(step));
+
+   if(lots < minLot)
+     {
+      PrintFormat("ENTRY_REJECTED_VOLUME_RISK_EXCEEDED | raw_lots=%.8f | min_lot=%.8f | risk_budget=%.2f | min_lot_risk=%.2f",
+                  rawLots, minLot, riskMoney, riskPerLot * minLot);
+      return 0.0;
+     }
+
+   if(lots > maxLot)
+      lots = MathFloor(maxLot / step) * step;
+
+   lots = NormalizeDouble(lots, VolumeDigits(step));
+
+   double margin = 0.0;
+   double marketPrice = (orderType == ORDER_TYPE_BUY ?
+                         SymbolInfoDouble(_Symbol, SYMBOL_ASK) :
+                         SymbolInfoDouble(_Symbol, SYMBOL_BID));
+   if(!OrderCalcMargin(orderType, _Symbol, lots, marketPrice, margin))
+     {
+      PrintFormat("ENTRY_REJECTED_MARGIN_CALC_FAILED | error=%d", GetLastError());
+      return 0.0;
+     }
+   if(margin > AccountInfoDouble(ACCOUNT_MARGIN_FREE))
+     {
+      PrintFormat("ENTRY_REJECTED_INSUFFICIENT_MARGIN | required=%.2f | free=%.2f",
+                  margin, AccountInfoDouble(ACCOUNT_MARGIN_FREE));
+      return 0.0;
+     }
+
+   PrintFormat("RISK_CALC | equity=%.2f | risk_budget=%.2f | entry=%.*f | SL=%.*f | risk_per_lot=%.2f | lots=%.8f | estimated_risk=%.2f",
+               equity, riskMoney, _Digits, entry, _Digits, sl,
+               riskPerLot, lots, riskPerLot * lots);
+   return lots;
+  }
+
+//+------------------------------------------------------------------+
+//| Trailing logic unchanged: evaluated once per completed bar.      |
+//+------------------------------------------------------------------+
+void ManageTrailing(const ulong ticket, const ENUM_POSITION_TYPE type,
+                    const double atr)
+  {
+   if(!PositionSelectByTicket(ticket)) return;
+
+   double close1 = iClose(_Symbol, _Period, 1);
+   double currentSL = PositionGetDouble(POSITION_SL);
+   double tp = PositionGetDouble(POSITION_TP);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+
+   if(close1 <= 0.0 || atr <= 0.0 || bid <= 0.0 || ask <= 0.0) return;
+
+   double newSL = 0.0;
+   ENUM_ORDER_TYPE orderType;
+   if(type == POSITION_TYPE_BUY)
+     {
+      newSL = NormalizePriceToTick(close1 - InpAtrTrailMult * atr);
+      orderType = ORDER_TYPE_BUY;
+      if(newSL <= currentSL) return;
+     }
+   else
+     {
+      newSL = NormalizePriceToTick(close1 + InpAtrTrailMult * atr);
+      orderType = ORDER_TYPE_SELL;
+      if(currentSL != 0.0 && newSL >= currentSL) return;
+     }
+
+   if(!ValidateStop(orderType, newSL, bid, ask)) return;
+
+   bool local = trade.PositionModify(ticket, newSL, tp);
+   LogTradeResult("TRAILING_MODIFY_REQUEST", local);
+   if(!local || !IsAcceptedRetcode(trade.ResultRetcode()))
+     {
+      Print("TRAILING_MODIFY_REJECTED");
+      return;
+     }
+   if(!PositionSelectByTicket(ticket))
+     {
+      PrintFormat("TRAILING_MODIFY_POSITION_NOT_FOUND | ticket=%I64u", ticket);
+      return;
+     }
+   double confirmedSL = PositionGetDouble(POSITION_SL);
+   double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   if(tickSize <= 0.0 || MathAbs(confirmedSL - newSL) > tickSize * 0.5)
+      PrintFormat("TRAILING_MODIFY_NOT_CONFIRMED | ticket=%I64u | requested_SL=%.*f | current_SL=%.*f",
+                  ticket, _Digits, newSL, _Digits, confirmedSL);
+   else
+     {
+      PrintFormat("TRAILING_MODIFY_CONFIRMED | ticket=%I64u | SL=%.*f",
+                  ticket, _Digits, confirmedSL);
+      SaveActivePositionSnapshot(ticket);
+     }
+  }
+
+//+------------------------------------------------------------------+
+bool OpenPosition(const ENUM_ORDER_TYPE orderType, const double atr)
+  {
+   if(!TradingAllowed()) return false;
+
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   if(bid <= 0.0 || ask <= 0.0 || atr <= 0.0) return false;
+
+   double entry = NormalizePriceToTick(orderType == ORDER_TYPE_BUY ? ask : bid);
+   if(entry <= 0.0) return false;
+   double distance = InpAtrStopMult * atr;
+   double sl = (orderType == ORDER_TYPE_BUY ?
+                NormalizePriceToTick(entry - distance) :
+                NormalizePriceToTick(entry + distance));
+
+   if(!ValidateStop(orderType, sl, bid, ask))
+     {
+      Print("ENTRY_REJECTED_INVALID_INITIAL_STOP");
+      return false;
+     }
+
+   double riskMoney = 0.0, riskPerLot = 0.0;
+   double lots = CalcLots(orderType, entry, sl, riskMoney, riskPerLot);
+   if(lots <= 0.0) return false;
+
+   PrintFormat("ORDER_REQUEST_SENT | side=%s | lots=%.8f | estimated_entry=%.*f | SL=%.*f",
+               orderType == ORDER_TYPE_BUY ? "BUY" : "SELL",
+               lots, _Digits, entry, _Digits, sl);
+
+   pendingOrderType = orderType;
+   pendingRequestedVolume = lots;
+   pendingRequestedEntry = entry;
+   pendingReportedFillPrice = 0.0;
+   pendingRequestedSL = sl;
+   pendingOrderTicket = 0;
+   pendingDealTicket = 0;
+   pendingEntryTime = TimeCurrent();
+   pendingEntryConfirmation = true;
+   pendingLogIssued = false;
+   SaveRuntimeState(); // persist intent before sending request
+
+   bool local = false;
+   if(orderType == ORDER_TYPE_BUY)
+      local = trade.Buy(lots, _Symbol, 0.0, sl, 0.0, "TrendFollower BUY");
+   else
+      local = trade.Sell(lots, _Symbol, 0.0, sl, 0.0, "TrendFollower SELL");
+
+   LogTradeResult("ORDER_RESULT", local);
+
+   if(!local || !IsAcceptedRetcode(trade.ResultRetcode()))
+     {
+      uint failedRetcode = trade.ResultRetcode();
+      bool ambiguousResult = (!local || failedRetcode == TRADE_RETCODE_TIMEOUT ||
+                              failedRetcode == TRADE_RETCODE_CONNECTION ||
+                              failedRetcode == TRADE_RETCODE_ERROR);
+      if(ambiguousResult)
+        {
+         pendingOrderTicket = trade.ResultOrder();
+         pendingDealTicket = trade.ResultDeal();
+         pendingReportedFillPrice = trade.ResultPrice();
+         pendingEntryTime = TimeCurrent();
+         pendingEntryConfirmation = true;
+         PrintFormat("ORDER_RESULT_UNCERTAIN | retcode=%u | persist state and reconcile; no resend", failedRetcode);
+         SetEmergencyLock(true);
+         return false;
+        }
+      PrintFormat("ORDER_REJECTED | retcode=%u", failedRetcode);
+      ClearPendingRuntimeState();
+      return false;
+     }
+
+   Print("ORDER_ACCEPTED_BY_SERVER");
+   pendingOrderTicket = trade.ResultOrder();
+   pendingDealTicket = trade.ResultDeal();
+   pendingReportedFillPrice = trade.ResultPrice();
+   pendingEntryTime = TimeCurrent();
+   SaveRuntimeState();
+
+   ulong ticket = 0;
+   ENUM_POSITION_TYPE type;
+   int count = GetOwnedPositions(ticket, type);
+   if(count == 1)
+     {
+      // Reconcile on the next tick so an active remainder order is detected
+      // before a partial execution is accepted as final.
+      pendingEntryConfirmation = true;
+      SaveRuntimeState();
+      return true;
+     }
+
+   // Do not resend an accepted request just because the position is not
+   // visible yet. Wait for confirmation to avoid duplicate exposure.
+   pendingEntryConfirmation = true;
+   Print("ORDER_ACCEPTED_NOT_YET_CONFIRMED | reconciliation timeout=30s | no automatic resend");
+   return true;
+  }
+
+//+------------------------------------------------------------------+
+//| OnInit                                                           |
+//+------------------------------------------------------------------+
+int OnInit()
+  {
+   if(InpDonchianPeriod < 2 || InpEmaPeriod < 2 || InpAdxPeriod < 2 ||
+      InpAtrPeriod < 2 || InpRiskPercent <= 0.0 ||
+      InpMaxDrawdownPct <= 0.0 || InpAtrStopMult <= 0.0 ||
+      InpAtrTrailMult <= 0.0 || InpAdxMin < 0.0 || InpMaxSpread < 0)
+     {
+      Print("INIT_FAILED | invalid input parameters");
+      return INIT_PARAMETERS_INCORRECT;
+     }
+
+   hEma = iMA(_Symbol, _Period, InpEmaPeriod, 0, MODE_EMA, PRICE_CLOSE);
+   hAdx = iADX(_Symbol, _Period, InpAdxPeriod);
+   hAtr = iATR(_Symbol, _Period, InpAtrPeriod);
+
+   if(hEma == INVALID_HANDLE || hAdx == INVALID_HANDLE || hAtr == INVALID_HANDLE)
+     {
+      PrintFormat("INIT_FAILED | indicator handle error=%d", GetLastError());
+      return INIT_FAILED;
+     }
+
+   trade.SetExpertMagicNumber(InpMagic);
+   trade.SetDeviationInPoints(20);
+   trade.SetTypeFillingBySymbol(_Symbol);
+   trade.SetAsyncMode(false);
+
+   string stateIdentity = StringFormat("%I64d|%s|%s|%d|%I64u", AccountInfoInteger(ACCOUNT_LOGIN), AccountInfoString(ACCOUNT_SERVER), _Symbol, (int)_Period, InpMagic);
+   stateVariablePrefix = "TF106_STATE_" + StringFormat("%08X_", HashString(stateIdentity));
+   bool hadRuntimeState = (GlobalVariableCheck(StateKey("VERSION")) || GlobalVariableCheck(StateKey("COMMIT")));
+   LoadPeakEquity();
+   LoadRuntimeState();
+   lastBarTime = iTime(_Symbol, _Period, 0);
+
+   ulong ticket = 0;
+   ENUM_POSITION_TYPE type;
+   int owned = GetOwnedPositions(ticket, type);
+   if(owned == 1 && PositionSelectByTicket(ticket))
+     {
+      PrintFormat("POSITION_RECOVERED_ON_INIT | ticket=%I64u | side=%s | volume=%.8f | open=%.*f | SL=%.*f | TP=%.*f",
+                  ticket, type == POSITION_TYPE_BUY ? "BUY" : "SELL",
+                  PositionGetDouble(POSITION_VOLUME), _Digits, PositionGetDouble(POSITION_PRICE_OPEN),
+                  _Digits, PositionGetDouble(POSITION_SL), _Digits, PositionGetDouble(POSITION_TP));
+      bool activeOrderFoundOnInit = false;
+      for(int i = OrdersTotal() - 1; i >= 0; i--)
+        {
+         ulong orderTicket = OrderGetTicket(i);
+         if(orderTicket == 0) continue;
+         if(OrderGetString(ORDER_SYMBOL) == _Symbol && (ulong)OrderGetInteger(ORDER_MAGIC) == InpMagic)
+           { activeOrderFoundOnInit = true; break; }
+        }
+      if(pendingEntryConfirmation && activeOrderFoundOnInit)
+         Print("INIT_PENDING_ENTRY_WITH_ACTIVE_ORDER | reconciliation deferred; no partial execution accepted");
+      else if(pendingEntryConfirmation) ValidateConfirmedPosition(ticket);
+      else ValidateRecoveredPosition(ticket);
+     }
+   else if(owned > 1)
+     {
+      PrintFormat("INIT_WARNING_MULTIPLE_OWN_POSITIONS | count=%d | emergency lock enabled", owned);
+      SetEmergencyLock(true);
+     }
+   else if(pendingEntryConfirmation)
+      Print("INIT_PENDING_ENTRY_RESTORED | will reconcile before any new entry");
+   else if(owned == 0 && activePositionSnapshot)
+     {
+      Print("INIT_NO_OWNED_POSITION | clearing stale active-position snapshot");
+      ClearActivePositionSnapshot();
+     }
+
+   if(HasForeignPositionOnSymbol())
+     {
+      Print("INIT_WARNING_FOREIGN_NETTING_POSITION | entries on this symbol will be blocked");
+      SetEmergencyLock(true);
+     }
+   if(!hadRuntimeState && owned == 0 && !runtimeStateCorrupt) SaveRuntimeState();
+   if(emergencyLock) Print("INIT_EMERGENCY_LOCK_ACTIVE | trading remains blocked after restart");
+
+   PrintFormat("TrendFollower v1.06 initialized | symbol=%s | timeframe=%s | magic=%I64u | strategy parameters unchanged",
+               _Symbol, EnumToString(_Period), InpMagic);
+   return INIT_SUCCEEDED;
+  }
+
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+  {
+   if(hEma != INVALID_HANDLE) IndicatorRelease(hEma);
+   if(hAdx != INVALID_HANDLE) IndicatorRelease(hAdx);
+   if(hAtr != INVALID_HANDLE) IndicatorRelease(hAtr);
+   Comment("");
+  }
+
+//+------------------------------------------------------------------+
+//| OnTick: DD is monitored every tick; strategy decisions once/bar. |
+//+------------------------------------------------------------------+
+void OnTick()
+  {
+   UpdatePeakEquity();
+   UpdateDrawdownState();
+
+   // Even while emergency-locked, keep reconciling an accepted request so a
+   // late-arriving position is still validated/protected after restart.
+   if(pendingEntryConfirmation)
+     {
+      ReconcilePendingEntry();
+      if(pendingEntryConfirmation) return;
+     }
+   if(emergencyLock)
+     {
+      ManageEmergencyPosition();
+      return;
+     }
+
+   datetime currentBar = iTime(_Symbol, _Period, 0);
+   if(currentBar == 0 || currentBar == lastBarTime) return;
+
+   // Do not mark the bar processed until every required data item is ready.
+   if(Bars(_Symbol, _Period) < InpEmaPeriod + InpDonchianPeriod + 10)
+      return;
+
+   double ema = 0.0, adx = 0.0, atr = 0.0;
+   if(!GetValue(hEma, 0, 1, ema)) return;
+   if(!GetValue(hAdx, 0, 1, adx)) return;
+   if(!GetValue(hAtr, 0, 1, atr)) return;
+
+   double close1 = iClose(_Symbol, _Period, 1);
+   if(close1 <= 0.0 || atr <= 0.0) return;
+
+   int idxHigh = iHighest(_Symbol, _Period, MODE_HIGH, InpDonchianPeriod, 2);
+   int idxLow  = iLowest(_Symbol, _Period, MODE_LOW, InpDonchianPeriod, 2);
+   if(idxHigh < 0 || idxLow < 0) return;
+
+   double upper = iHigh(_Symbol, _Period, idxHigh);
+   double lower = iLow(_Symbol, _Period, idxLow);
+   if(upper <= 0.0 || lower <= 0.0) return;
+
+   // All data is now valid: this bar is processed exactly once.
+   lastBarTime = currentBar;
+
+   bool buySignal = (close1 > upper && close1 > ema && adx > InpAdxMin);
+   bool sellSignal = (close1 < lower && close1 < ema && adx > InpAdxMin);
+
+   PrintFormat("SIGNAL_EVALUATED | bar=%s | close=%.5f | upper=%.5f | lower=%.5f | EMA=%.5f | ADX=%.3f | ATR=%.5f | spread=%d | buy=%s | sell=%s",
+               TimeToString(iTime(_Symbol, _Period, 1)),
+               close1, upper, lower, ema, adx, atr,
+               (int)SymbolInfoInteger(_Symbol, SYMBOL_SPREAD),
+               buySignal ? "true" : "false",
+               sellSignal ? "true" : "false");
+
+   ulong ticket = 0;
+   ENUM_POSITION_TYPE type;
+   int positionCount = GetOwnedPositions(ticket, type);
+
+   if(positionCount > 1)
+     {
+      PrintFormat("POSITION_MANAGEMENT_BLOCKED_MULTIPLE | count=%d", positionCount);
+      return;
+     }
+
+   if(HasForeignPositionOnSymbol())
+     {
+      Print("POSITION_MANAGEMENT_BLOCKED_FOREIGN_NETTING_POSITION");
+      return;
+     }
+
+   bool hasPosition = (positionCount == 1);
+   if(hasPosition)
+     {
+      if(!PositionSelectByTicket(ticket))
+        {
+         Print("POSITION_SELECTION_FAILED");
+         return;
+        }
+
+      if((type == POSITION_TYPE_BUY && sellSignal) ||
+         (type == POSITION_TYPE_SELL && buySignal))
+        {
+         PrintFormat("CLOSE_REQUEST_SENT | ticket=%I64u | reason=opposite_signal", ticket);
+         bool closeLocal = trade.PositionClose(ticket);
+         LogTradeResult("POSITION_CLOSE_RESULT", closeLocal);
+
+         if(!closeLocal || !IsAcceptedRetcode(trade.ResultRetcode()))
+           {
+            Print("POSITION_CLOSE_REJECTED | opposite entry prohibited");
+            return;
+           }
+
+         if(PositionSelectByTicket(ticket))
+           {
+            Print("POSITION_CLOSE_NOT_CONFIRMED | opposite entry prohibited");
+            return;
+           }
+
+         PrintFormat("POSITION_CLOSE_CONFIRMED | ticket=%I64u", ticket);
+         ClearActivePositionSnapshot();
+         hasPosition = false;
+        }
+      else
+        {
+         ManageTrailing(ticket, type, atr);
+         return;
+        }
+     }
+
+   if(!hasPosition && !emergencyLock && !pendingEntryConfirmation) // no owned position remains
+     {
+      if(buySignal)
+         OpenPosition(ORDER_TYPE_BUY, atr);
+      else if(sellSignal)
+         OpenPosition(ORDER_TYPE_SELL, atr);
+      else
+        {
+         string reason = "";
+         if(close1 <= upper && close1 >= lower) reason += "DONCHIAN_NOT_BROKEN;";
+         if(close1 <= ema) reason += "CLOSE_NOT_ABOVE_EMA;";
+         if(close1 >= ema) reason += "CLOSE_NOT_BELOW_EMA;";
+         if(adx <= InpAdxMin) reason += "ADX_BELOW_OR_EQUAL_MIN;";
+         PrintFormat("NO_ENTRY_SIGNAL | close=%.5f | upper=%.5f | lower=%.5f | EMA=%.5f | ADX=%.3f | minADX=%.3f | reasons=%s", close1, upper, lower, ema, adx, InpAdxMin, reason);
+        }
+     }
+  }
+//+------------------------------------------------------------------+
