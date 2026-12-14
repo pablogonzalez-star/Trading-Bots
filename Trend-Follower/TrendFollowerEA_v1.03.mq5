@@ -5,7 +5,7 @@
 //| DEMO / Strategy Tester only until independently validated.       |
 //+------------------------------------------------------------------+
 #property copyright "Educational"
-#property version   "1.02"
+#property version   "1.03"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -769,7 +769,22 @@ bool OpenPosition(const ENUM_ORDER_TYPE orderType, const double atr)
 
    if(!local || !IsAcceptedRetcode(trade.ResultRetcode()))
      {
-      Print("ORDER_REJECTED");
+      uint failedRetcode = trade.ResultRetcode();
+      bool ambiguousResult = (!local || failedRetcode == TRADE_RETCODE_TIMEOUT ||
+                              failedRetcode == TRADE_RETCODE_CONNECTION ||
+                              failedRetcode == TRADE_RETCODE_ERROR);
+      if(ambiguousResult)
+        {
+         pendingOrderTicket = trade.ResultOrder();
+         pendingDealTicket = trade.ResultDeal();
+         pendingReportedFillPrice = trade.ResultPrice();
+         pendingEntryTime = TimeCurrent();
+         pendingEntryConfirmation = true;
+         PrintFormat("ORDER_RESULT_UNCERTAIN | retcode=%u | persist state and reconcile; no resend", failedRetcode);
+         SetEmergencyLock(true);
+         return false;
+        }
+      PrintFormat("ORDER_REJECTED | retcode=%u", failedRetcode);
       ClearPendingRuntimeState();
       return false;
      }
