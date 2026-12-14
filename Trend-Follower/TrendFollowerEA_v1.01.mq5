@@ -422,10 +422,23 @@ void ManageTrailing(const ulong ticket, const ENUM_POSITION_TYPE type,
    bool local = trade.PositionModify(ticket, newSL, tp);
    LogTradeResult("TRAILING_MODIFY_REQUEST", local);
    if(!local || !IsAcceptedRetcode(trade.ResultRetcode()))
+     {
       Print("TRAILING_MODIFY_REJECTED");
+      return;
+     }
+   if(!PositionSelectByTicket(ticket))
+     {
+      PrintFormat("TRAILING_MODIFY_POSITION_NOT_FOUND | ticket=%I64u", ticket);
+      return;
+     }
+   double confirmedSL = PositionGetDouble(POSITION_SL);
+   double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   if(tickSize <= 0.0 || MathAbs(confirmedSL - newSL) > tickSize * 0.5)
+      PrintFormat("TRAILING_MODIFY_NOT_CONFIRMED | ticket=%I64u | requested_SL=%.*f | current_SL=%.*f",
+                  ticket, _Digits, newSL, _Digits, confirmedSL);
    else
-      PrintFormat("TRAILING_MODIFY_ACCEPTED | ticket=%I64u | SL=%.*f",
-                  ticket, _Digits, newSL);
+      PrintFormat("TRAILING_MODIFY_CONFIRMED | ticket=%I64u | SL=%.*f",
+                  ticket, _Digits, confirmedSL);
   }
 
 //+------------------------------------------------------------------+
@@ -437,7 +450,8 @@ bool OpenPosition(const ENUM_ORDER_TYPE orderType, const double atr)
    double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
    if(bid <= 0.0 || ask <= 0.0 || atr <= 0.0) return false;
 
-   double entry = (orderType == ORDER_TYPE_BUY ? ask : bid);
+   double entry = NormalizePriceToTick(orderType == ORDER_TYPE_BUY ? ask : bid);
+   if(entry <= 0.0) return false;
    double distance = InpAtrStopMult * atr;
    double sl = (orderType == ORDER_TYPE_BUY ?
                 NormalizePriceToTick(entry - distance) :
