@@ -447,7 +447,7 @@ bool ValidateConfirmedPosition(const ulong ticket)
          PrintFormat("ENTRY_MISMATCH_CLOSE_CONFIRMED | ticket=%I64u", ticket);
       else
          PrintFormat("ENTRY_MISMATCH_POSITION_STILL_OPEN | ticket=%I64u", ticket);
-      emergencyLock = true;
+      SetEmergencyLock(true);
       return false;
      }
 
@@ -477,7 +477,7 @@ bool ValidateConfirmedPosition(const ulong ticket)
          PrintFormat("UNPROTECTED_POSITION_CLOSE_CONFIRMED | ticket=%I64u", ticket);
       else
          PrintFormat("CRITICAL_POSITION_STILL_OPEN_WITHOUT_CONFIRMED_SL | ticket=%I64u | emergency lock enabled", ticket);
-      emergencyLock = true;
+      SetEmergencyLock(true);
       return false;
      }
 
@@ -501,7 +501,7 @@ void ReconcilePendingEntry()
      }
    if(count > 1)
      {
-      emergencyLock = true;
+      SetEmergencyLock(true);
       PrintFormat("PENDING_ENTRY_MULTIPLE_POSITIONS | count=%d | emergency lock enabled", count);
       return;
      }
@@ -519,7 +519,7 @@ void ReconcilePendingEntry()
      {
       if(pendingEntryTime > 0 && (TimeCurrent() - pendingEntryTime) >= timeoutSeconds)
         {
-         emergencyLock = true;
+         SetEmergencyLock(true);
          if(!pendingLogIssued)
             PrintFormat("PENDING_ACTIVE_ORDER_TIMEOUT | seconds=%d | active order remains; no cancel or resend; manual reconciliation required", timeoutSeconds);
          pendingLogIssued = true;
@@ -548,7 +548,7 @@ void ReconcilePendingEntry()
       return;
      }
 
-   emergencyLock = true;
+   SetEmergencyLock(true);
    if(!pendingLogIssued)
      {
       PrintFormat("PENDING_ENTRY_UNRESOLVED_AFTER_TIMEOUT | seconds=%d | order=%I64u | deal=%I64u | emergency lock enabled; manual reconciliation required",
@@ -880,13 +880,13 @@ void OnTick()
   {
    UpdatePeakEquity();
    UpdateDrawdownState();
-   if(emergencyLock) return;
 
-   // Reconcile uncertain accepted requests; never blindly resend them.
+   // Even while emergency-locked, keep reconciling an accepted request so a
+   // late-arriving position is still validated/protected after restart.
    if(pendingEntryConfirmation)
      {
       ReconcilePendingEntry();
-      if(pendingEntryConfirmation || emergencyLock) return;
+      if(pendingEntryConfirmation) return;
      }
    if(emergencyLock) return;
 
