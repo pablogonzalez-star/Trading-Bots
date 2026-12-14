@@ -36,7 +36,6 @@ datetime lastBarTime = 0;
 double   peakEquity = 0.0;
 bool     pendingEntryConfirmation = false;
 datetime pendingEntryTime = 0;
-bool     recoveryLogged = false;
 string   peakVariableName = "";
 
 //+------------------------------------------------------------------+
@@ -146,6 +145,7 @@ void UpdatePeakEquity()
       peakEquity = equity;
       if(!MQLInfoInteger(MQL_TESTER) && peakVariableName != "")
          GlobalVariableSet(peakVariableName, peakEquity);
+      GlobalVariablesFlush();
      }
   }
 
@@ -547,7 +547,6 @@ int OnInit()
    int owned = GetOwnedPositions(ticket, type);
    if(owned == 1 && PositionSelectByTicket(ticket))
      {
-      recoveryLogged = true;
       PrintFormat("POSITION_RECOVERED_ON_INIT | ticket=%I64u | side=%s | volume=%.8f | open=%.*f | SL=%.*f | TP=%.*f",
                   ticket, type == POSITION_TYPE_BUY ? "BUY" : "SELL",
                   PositionGetDouble(POSITION_VOLUME),
