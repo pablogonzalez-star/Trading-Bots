@@ -1,0 +1,705 @@
+//+------------------------------------------------------------------+
+//|                                      TrendFollowerEA_v1.01.mq5   |
+//| Technical reliability update of v1.00.                            |
+//| Strategy rules and input defaults intentionally preserved.       |
+//| DEMO / Strategy Tester only until independently validated.       |
+//+------------------------------------------------------------------+
+#property copyright "Educational"
+#property version   "1.01"
+#property strict
+
+#include <Trade/Trade.mqh>
+
+//--- Strategy: unchanged from v1.00
+input group "Estrategia"
+input int    InpDonchianPeriod = 20;
+input int    InpEmaPeriod      = 200;
+input int    InpAdxPeriod      = 14;
+input double InpAdxMin         = 20.0;
+input int    InpAtrPeriod      = 14;
+input double InpAtrStopMult    = 2.0;
+input double InpAtrTrailMult   = 3.0;
+
+//--- Risk: unchanged from v1.00
+input group "Riesgo"
+input double InpRiskPercent    = 1.0;
+input double InpMaxDrawdownPct = 15.0;
+input int    InpMaxSpread      = 30;
+input ulong  InpMagic          = 20260101;
+
+//--- Runtime state
+CTrade   trade;
+int      hEma = INVALID_HANDLE;
+int      hAdx = INVALID_HANDLE;
+int      hAtr = INVALID_HANDLE;
+datetime lastBarTime = 0;
+double   peakEquity = 0.0;
+bool     pendingEntryConfirmation = false;
+datetime pendingEntryTime = 0;
+string   peakVariableName = "";
+
+//+------------------------------------------------------------------+
+//| Utility: stable hash for a terminal Global Variable key          |
+//+------------------------------------------------------------------+
+uint HashString(const string value)
+  {
+   uint hash = 2166136261;
+   for(int i = 0; i < StringLen(value); i++)
+     {
+      hash ^= (uint)StringGetCharacter(value, i);
+      hash *= 16777619;
+     }
+   return hash;
+  }
+
+//+------------------------------------------------------------------+
+string BuildPeakVariableName()
+  {
+   string identity = StringFormat("%I64d|%s|%s|%d|%I64u|%s",
+                                  AccountInfoInteger(ACCOUNT_LOGIN),
+                                  AccountInfoString(ACCOUNT_SERVER),
+                                  _Symbol,
+                                  (int)_Period,
+                                  InpMagic,
+                                  MQLInfoInteger(MQL_TESTER) ? "TESTER" : "TERMINAL");
+   return "TF101_PEAK_" + StringFormat("%08X", HashString(identity));
+  }
+
+//+------------------------------------------------------------------+
+double NormalizePriceToTick(const double price)
+  {
+   double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   if(tickSize <= 0.0) return 0.0;
+   double normalized = MathRound(price / tickSize) * tickSize;
+   return NormalizeDouble(normalized, _Digits);
+  }
+
+//+------------------------------------------------------------------+
+int VolumeDigits(const double step)
+  {
+   for(int digits = 0; digits <= 8; digits++)
+      if(MathAbs(step - NormalizeDouble(step, digits)) < 1e-10)
+         return digits;
+   return 8;
+  }
+
+//+------------------------------------------------------------------+
+bool IsAcceptedRetcode(const uint retcode)
+  {
+   return (retcode == TRADE_RETCODE_DONE ||
+           retcode == TRADE_RETCODE_DONE_PARTIAL ||
+           retcode == TRADE_RETCODE_PLACED ||
+           retcode == TRADE_RETCODE_NO_CHANGES);
+  }
+
+//+------------------------------------------------------------------+
+void LogTradeResult(const string action, const bool localResult)
+  {
+   PrintFormat("%s | local=%s | retcode=%u | %s | order=%I64u | deal=%I64u | price=%.*f | volume=%.8f",
+               action,
+               localResult ? "true" : "false",
+               trade.ResultRetcode(),
+               trade.ResultRetcodeDescription(),
+               trade.ResultOrder(),
+               trade.ResultDeal(),
+               _Digits,
+               trade.ResultPrice(),
+               trade.ResultVolume());
+  }
+
+//+------------------------------------------------------------------+
+//| Peak equity persistence: tester state is isolated per run.       |
+//+------------------------------------------------------------------+
+void LoadPeakEquity()
+  {
+   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   if(MQLInfoInteger(MQL_TESTER))
+     {
+      peakEquity = equity;
+      PrintFormat("DD_INIT | TESTER isolated run | initial equity=%.2f", equity);
+      return;
+     }
+
+   peakVariableName = BuildPeakVariableName();
+   if(GlobalVariableCheck(peakVariableName))
+     {
+      peakEquity = GlobalVariableGet(peakVariableName);
+      if(peakEquity < equity) peakEquity = equity;
+     }
+   else
+      peakEquity = equity;
+
+   GlobalVariableSet(peakVariableName, peakEquity);
+   PrintFormat("DD_INIT | persistent key=%s | equity=%.2f | peak=%.2f",
+               peakVariableName, equity, peakEquity);
+  }
+
+//+------------------------------------------------------------------+
+void UpdatePeakEquity()
+  {
+   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   if(equity <= 0.0 || !MathIsValidNumber(equity)) return;
+
+   if(equity > peakEquity)
+     {
+      peakEquity = equity;
+      if(!MQLInfoInteger(MQL_TESTER) && peakVariableName != "")
+         GlobalVariableSet(peakVariableName, peakEquity);
+      GlobalVariablesFlush();
+     }
+  }
+
+//+------------------------------------------------------------------+
+double CurrentDrawdownPct()
+  {
+   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   if(peakEquity <= 0.0) return 0.0;
+   return MathMax(0.0, (peakEquity - equity) / peakEquity * 100.0);
+  }
+
+//+------------------------------------------------------------------+
+//| Count positions owned by this EA on this symbol.                 |
+//+------------------------------------------------------------------+
+int GetOwnedPositions(ulong &ticket, ENUM_POSITION_TYPE &type)
+  {
+   int count = 0;
+   ticket = 0;
+   type = (ENUM_POSITION_TYPE)-1;
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong tk = PositionGetTicket(i);
+      if(tk == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) == _Symbol &&
+         (ulong)PositionGetInteger(POSITION_MAGIC) == InpMagic)
+        {
+         count++;
+         if(count == 1)
+           {
+            ticket = tk;
+            type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+           }
+        }
+     }
+   return count;
+  }
+
+//+------------------------------------------------------------------+
+bool HasForeignPositionOnSymbol()
+  {
+   // In netting mode, a symbol position can be shared/merged. Do not
+   // interfere with a position that is not identified as ours.
+   if((ENUM_ACCOUNT_MARGIN_MODE)AccountInfoInteger(ACCOUNT_MARGIN_MODE) ==
+      ACCOUNT_MARGIN_MODE_RETAIL_HEDGING)
+      return false;
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong tk = PositionGetTicket(i);
+      if(tk == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) == _Symbol &&
+         (ulong)PositionGetInteger(POSITION_MAGIC) != InpMagic)
+         return true;
+     }
+   return false;
+  }
+
+//+------------------------------------------------------------------+
+bool GetValue(const int handle, const int buffer, const int shift, double &value)
+  {
+   if(handle == INVALID_HANDLE || BarsCalculated(handle) <= shift)
+      return false;
+
+   double data[1];
+   ResetLastError();
+   if(CopyBuffer(handle, buffer, shift, 1, data) != 1)
+     {
+      PrintFormat("INDICATOR_DATA_NOT_READY | handle=%d buffer=%d shift=%d error=%d",
+                  handle, buffer, shift, GetLastError());
+      return false;
+     }
+
+   if(!MathIsValidNumber(data[0]) || data[0] == EMPTY_VALUE)
+      return false;
+
+   value = data[0];
+   return true;
+  }
+
+//+------------------------------------------------------------------+
+bool TradingEnvironmentAllowed()
+  {
+   if(!TerminalInfoInteger(TERMINAL_CONNECTED)) return false;
+   if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED)) return false;
+   if(!MQLInfoInteger(MQL_TRADE_ALLOWED)) return false;
+
+   long mode = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_MODE);
+   if(mode == SYMBOL_TRADE_MODE_DISABLED || mode == SYMBOL_TRADE_MODE_CLOSEONLY)
+      return false;
+   return true;
+  }
+
+//+------------------------------------------------------------------+
+bool TradingAllowed()
+  {
+   UpdatePeakEquity();
+
+   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   double ddPct = CurrentDrawdownPct();
+   double ddMoney = MathMax(0.0, peakEquity - equity);
+
+   Comment("TrendFollower v1.01 | Equity: ", DoubleToString(equity, 2),
+           " | Peak: ", DoubleToString(peakEquity, 2),
+           " | DD: ", DoubleToString(ddPct, 2), "%");
+
+   PrintFormat("DD_STATUS | equity=%.2f | peak=%.2f | dd_money=%.2f | dd_pct=%.4f",
+               equity, peakEquity, ddMoney, ddPct);
+
+   if(ddPct >= InpMaxDrawdownPct)
+     {
+      PrintFormat("ENTRY_BLOCKED_DRAWDOWN | dd=%.4f%% | limit=%.4f%%",
+                  ddPct, InpMaxDrawdownPct);
+      return false;
+     }
+
+   if(!TradingEnvironmentAllowed())
+     {
+      Print("ENTRY_BLOCKED_TRADING_ENVIRONMENT");
+      return false;
+     }
+
+   if(InpMaxSpread > 0)
+     {
+      long spread = SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
+      if(spread > InpMaxSpread)
+        {
+         PrintFormat("ENTRY_BLOCKED_SPREAD | spread=%d points | max=%d",
+                     (int)spread, InpMaxSpread);
+         return false;
+        }
+     }
+   return true;
+  }
+
+//+------------------------------------------------------------------+
+//| Validate stop direction and broker distance constraints.         |
+//+------------------------------------------------------------------+
+bool ValidateStop(const ENUM_ORDER_TYPE orderType, const double sl,
+                  const double bid, const double ask)
+  {
+   double point = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
+   double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   if(point <= 0.0 || tickSize <= 0.0 || sl <= 0.0) return false;
+
+   long stopsLevel = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
+   long freezeLevel = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_FREEZE_LEVEL);
+   double minDistance = (double)MathMax(stopsLevel, freezeLevel) * point;
+
+   if(MathAbs(sl / tickSize - MathRound(sl / tickSize)) > 1e-6)
+     {
+      PrintFormat("STOP_REJECTED_TICK_ALIGNMENT | sl=%.*f tick=%.10f",
+                  _Digits, sl, tickSize);
+      return false;
+     }
+
+   if(orderType == ORDER_TYPE_BUY)
+     {
+      if(sl >= bid || (bid - sl) < minDistance)
+        {
+         PrintFormat("STOP_REJECTED_BUY | SL=%.*f Bid=%.*f min_distance=%.*f",
+                     _Digits, sl, _Digits, bid, _Digits, minDistance);
+         return false;
+        }
+     }
+   else if(orderType == ORDER_TYPE_SELL)
+     {
+      if(sl <= ask || (sl - ask) < minDistance)
+        {
+         PrintFormat("STOP_REJECTED_SELL | SL=%.*f Ask=%.*f min_distance=%.*f",
+                     _Digits, sl, _Digits, ask, _Digits, minDistance);
+         return false;
+        }
+     }
+   return true;
+  }
+
+//+------------------------------------------------------------------+
+//| Calculate lots using broker profit calculation at normalized SL. |
+//+------------------------------------------------------------------+
+double CalcLots(const ENUM_ORDER_TYPE orderType, const double entry,
+                const double sl, double &riskMoney, double &riskPerLot)
+  {
+   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   riskMoney = equity * InpRiskPercent / 100.0;
+   riskPerLot = 0.0;
+
+   double profit = 0.0;
+   if(!OrderCalcProfit(orderType, _Symbol, 1.0, entry, sl, profit))
+     {
+      PrintFormat("LOT_CALC_FAILED_ORDERCALCPROFIT | error=%d", GetLastError());
+      return 0.0;
+     }
+
+   riskPerLot = MathAbs(profit);
+   if(riskPerLot <= 0.0 || riskMoney <= 0.0) return 0.0;
+
+   double rawLots = riskMoney / riskPerLot;
+   double step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   double minLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double maxLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   if(step <= 0.0 || minLot <= 0.0 || maxLot < minLot) return 0.0;
+
+   double lots = MathFloor((rawLots + 1e-12) / step) * step;
+   lots = NormalizeDouble(lots, VolumeDigits(step));
+
+   if(lots < minLot)
+     {
+      PrintFormat("ENTRY_REJECTED_VOLUME_RISK_EXCEEDED | raw_lots=%.8f | min_lot=%.8f | risk_budget=%.2f | min_lot_risk=%.2f",
+                  rawLots, minLot, riskMoney, riskPerLot * minLot);
+      return 0.0;
+     }
+
+   if(lots > maxLot)
+      lots = MathFloor(maxLot / step) * step;
+
+   lots = NormalizeDouble(lots, VolumeDigits(step));
+
+   double margin = 0.0;
+   double marketPrice = (orderType == ORDER_TYPE_BUY ?
+                         SymbolInfoDouble(_Symbol, SYMBOL_ASK) :
+                         SymbolInfoDouble(_Symbol, SYMBOL_BID));
+   if(!OrderCalcMargin(orderType, _Symbol, lots, marketPrice, margin))
+     {
+      PrintFormat("ENTRY_REJECTED_MARGIN_CALC_FAILED | error=%d", GetLastError());
+      return 0.0;
+     }
+   if(margin > AccountInfoDouble(ACCOUNT_MARGIN_FREE))
+     {
+      PrintFormat("ENTRY_REJECTED_INSUFFICIENT_MARGIN | required=%.2f | free=%.2f",
+                  margin, AccountInfoDouble(ACCOUNT_MARGIN_FREE));
+      return 0.0;
+     }
+
+   PrintFormat("RISK_CALC | equity=%.2f | risk_budget=%.2f | entry=%.*f | SL=%.*f | risk_per_lot=%.2f | lots=%.8f | estimated_risk=%.2f",
+               equity, riskMoney, _Digits, entry, _Digits, sl,
+               riskPerLot, lots, riskPerLot * lots);
+   return lots;
+  }
+
+//+------------------------------------------------------------------+
+//| Trailing logic unchanged: evaluated once per completed bar.      |
+//+------------------------------------------------------------------+
+void ManageTrailing(const ulong ticket, const ENUM_POSITION_TYPE type,
+                    const double atr)
+  {
+   if(!PositionSelectByTicket(ticket)) return;
+
+   double close1 = iClose(_Symbol, _Period, 1);
+   double currentSL = PositionGetDouble(POSITION_SL);
+   double tp = PositionGetDouble(POSITION_TP);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+
+   if(close1 <= 0.0 || atr <= 0.0 || bid <= 0.0 || ask <= 0.0) return;
+
+   double newSL = 0.0;
+   ENUM_ORDER_TYPE orderType;
+   if(type == POSITION_TYPE_BUY)
+     {
+      newSL = NormalizePriceToTick(close1 - InpAtrTrailMult * atr);
+      orderType = ORDER_TYPE_BUY;
+      if(newSL <= currentSL) return;
+     }
+   else
+     {
+      newSL = NormalizePriceToTick(close1 + InpAtrTrailMult * atr);
+      orderType = ORDER_TYPE_SELL;
+      if(currentSL != 0.0 && newSL >= currentSL) return;
+     }
+
+   if(!ValidateStop(orderType, newSL, bid, ask)) return;
+
+   bool local = trade.PositionModify(ticket, newSL, tp);
+   LogTradeResult("TRAILING_MODIFY_REQUEST", local);
+   if(!local || !IsAcceptedRetcode(trade.ResultRetcode()))
+     {
+      Print("TRAILING_MODIFY_REJECTED");
+      return;
+     }
+   if(!PositionSelectByTicket(ticket))
+     {
+      PrintFormat("TRAILING_MODIFY_POSITION_NOT_FOUND | ticket=%I64u", ticket);
+      return;
+     }
+   double confirmedSL = PositionGetDouble(POSITION_SL);
+   double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   if(tickSize <= 0.0 || MathAbs(confirmedSL - newSL) > tickSize * 0.5)
+      PrintFormat("TRAILING_MODIFY_NOT_CONFIRMED | ticket=%I64u | requested_SL=%.*f | current_SL=%.*f",
+                  ticket, _Digits, newSL, _Digits, confirmedSL);
+   else
+      PrintFormat("TRAILING_MODIFY_CONFIRMED | ticket=%I64u | SL=%.*f",
+                  ticket, _Digits, confirmedSL);
+  }
+
+//+------------------------------------------------------------------+
+bool OpenPosition(const ENUM_ORDER_TYPE orderType, const double atr)
+  {
+   if(!TradingAllowed()) return false;
+
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   if(bid <= 0.0 || ask <= 0.0 || atr <= 0.0) return false;
+
+   double entry = NormalizePriceToTick(orderType == ORDER_TYPE_BUY ? ask : bid);
+   if(entry <= 0.0) return false;
+   double distance = InpAtrStopMult * atr;
+   double sl = (orderType == ORDER_TYPE_BUY ?
+                NormalizePriceToTick(entry - distance) :
+                NormalizePriceToTick(entry + distance));
+
+   if(!ValidateStop(orderType, sl, bid, ask))
+     {
+      Print("ENTRY_REJECTED_INVALID_INITIAL_STOP");
+      return false;
+     }
+
+   double riskMoney = 0.0, riskPerLot = 0.0;
+   double lots = CalcLots(orderType, entry, sl, riskMoney, riskPerLot);
+   if(lots <= 0.0) return false;
+
+   PrintFormat("ORDER_REQUEST_SENT | side=%s | lots=%.8f | estimated_entry=%.*f | SL=%.*f",
+               orderType == ORDER_TYPE_BUY ? "BUY" : "SELL",
+               lots, _Digits, entry, _Digits, sl);
+
+   bool local = false;
+   if(orderType == ORDER_TYPE_BUY)
+      local = trade.Buy(lots, _Symbol, 0.0, sl, 0.0, "TrendFollower BUY");
+   else
+      local = trade.Sell(lots, _Symbol, 0.0, sl, 0.0, "TrendFollower SELL");
+
+   LogTradeResult("ORDER_RESULT", local);
+
+   if(!local || !IsAcceptedRetcode(trade.ResultRetcode()))
+     {
+      Print("ORDER_REJECTED");
+      return false;
+     }
+
+   Print("ORDER_ACCEPTED_BY_SERVER");
+
+   ulong ticket = 0;
+   ENUM_POSITION_TYPE type;
+   int count = GetOwnedPositions(ticket, type);
+   if(count == 1)
+     {
+      PrintFormat("POSITION_CONFIRMED | ticket=%I64u | side=%s | volume=%.8f | open=%.*f | SL=%.*f",
+                  ticket,
+                  type == POSITION_TYPE_BUY ? "BUY" : "SELL",
+                  PositionGetDouble(POSITION_VOLUME),
+                  _Digits, PositionGetDouble(POSITION_PRICE_OPEN),
+                  _Digits, PositionGetDouble(POSITION_SL));
+      pendingEntryConfirmation = false;
+      return true;
+     }
+
+   // Do not resend an accepted request just because the position is not
+   // visible yet. Wait for confirmation to avoid duplicate exposure.
+   pendingEntryConfirmation = true;
+   pendingEntryTime = TimeCurrent();
+   Print("ORDER_ACCEPTED_NOT_YET_CONFIRMED | blocking further entries pending position confirmation");
+   return true;
+  }
+
+//+------------------------------------------------------------------+
+//| OnInit                                                           |
+//+------------------------------------------------------------------+
+int OnInit()
+  {
+   if(InpDonchianPeriod < 2 || InpEmaPeriod < 2 || InpAdxPeriod < 2 ||
+      InpAtrPeriod < 2 || InpRiskPercent <= 0.0 ||
+      InpMaxDrawdownPct <= 0.0 || InpAtrStopMult <= 0.0 ||
+      InpAtrTrailMult <= 0.0 || InpAdxMin < 0.0 || InpMaxSpread < 0)
+     {
+      Print("INIT_FAILED | invalid input parameters");
+      return INIT_PARAMETERS_INCORRECT;
+     }
+
+   hEma = iMA(_Symbol, _Period, InpEmaPeriod, 0, MODE_EMA, PRICE_CLOSE);
+   hAdx = iADX(_Symbol, _Period, InpAdxPeriod);
+   hAtr = iATR(_Symbol, _Period, InpAtrPeriod);
+
+   if(hEma == INVALID_HANDLE || hAdx == INVALID_HANDLE || hAtr == INVALID_HANDLE)
+     {
+      PrintFormat("INIT_FAILED | indicator handle error=%d", GetLastError());
+      return INIT_FAILED;
+     }
+
+   trade.SetExpertMagicNumber(InpMagic);
+   trade.SetDeviationInPoints(20);
+   trade.SetTypeFillingBySymbol(_Symbol);
+   trade.SetAsyncMode(false);
+
+   LoadPeakEquity();
+   lastBarTime = iTime(_Symbol, _Period, 0);
+
+   ulong ticket = 0;
+   ENUM_POSITION_TYPE type;
+   int owned = GetOwnedPositions(ticket, type);
+   if(owned == 1 && PositionSelectByTicket(ticket))
+     {
+      PrintFormat("POSITION_RECOVERED_ON_INIT | ticket=%I64u | side=%s | volume=%.8f | open=%.*f | SL=%.*f | TP=%.*f",
+                  ticket, type == POSITION_TYPE_BUY ? "BUY" : "SELL",
+                  PositionGetDouble(POSITION_VOLUME),
+                  _Digits, PositionGetDouble(POSITION_PRICE_OPEN),
+                  _Digits, PositionGetDouble(POSITION_SL),
+                  _Digits, PositionGetDouble(POSITION_TP));
+     }
+   else if(owned > 1)
+      PrintFormat("INIT_WARNING_MULTIPLE_OWN_POSITIONS | count=%d | new entries will be blocked", owned);
+
+   if(HasForeignPositionOnSymbol())
+      Print("INIT_WARNING_FOREIGN_NETTING_POSITION | entries on this symbol will be blocked");
+
+   PrintFormat("TrendFollower v1.01 initialized | symbol=%s | timeframe=%s | magic=%I64u | strategy parameters unchanged",
+               _Symbol, EnumToString(_Period), InpMagic);
+   return INIT_SUCCEEDED;
+  }
+
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+  {
+   if(hEma != INVALID_HANDLE) IndicatorRelease(hEma);
+   if(hAdx != INVALID_HANDLE) IndicatorRelease(hAdx);
+   if(hAtr != INVALID_HANDLE) IndicatorRelease(hAtr);
+   Comment("");
+  }
+
+//+------------------------------------------------------------------+
+//| OnTick: DD is monitored every tick; strategy decisions once/bar. |
+//+------------------------------------------------------------------+
+void OnTick()
+  {
+   UpdatePeakEquity();
+
+   // Resolve accepted-but-not-yet-visible market requests without retrying.
+   if(pendingEntryConfirmation)
+     {
+      ulong pendingTicket = 0;
+      ENUM_POSITION_TYPE pendingType;
+      int pendingCount = GetOwnedPositions(pendingTicket, pendingType);
+      if(pendingCount == 1)
+        {
+         pendingEntryConfirmation = false;
+         PrintFormat("POSITION_CONFIRMED_AFTER_PENDING | ticket=%I64u | side=%s",
+                     pendingTicket,
+                     pendingType == POSITION_TYPE_BUY ? "BUY" : "SELL");
+        }
+      else
+        {
+         if(pendingCount > 1)
+            PrintFormat("PENDING_ENTRY_MULTIPLE_POSITIONS | count=%d | entries remain blocked", pendingCount);
+         return;
+        }
+     }
+
+   datetime currentBar = iTime(_Symbol, _Period, 0);
+   if(currentBar == 0 || currentBar == lastBarTime) return;
+
+   // Do not mark the bar processed until every required data item is ready.
+   if(Bars(_Symbol, _Period) < InpEmaPeriod + InpDonchianPeriod + 10)
+      return;
+
+   double ema = 0.0, adx = 0.0, atr = 0.0;
+   if(!GetValue(hEma, 0, 1, ema)) return;
+   if(!GetValue(hAdx, 0, 1, adx)) return;
+   if(!GetValue(hAtr, 0, 1, atr)) return;
+
+   double close1 = iClose(_Symbol, _Period, 1);
+   if(close1 <= 0.0 || atr <= 0.0) return;
+
+   int idxHigh = iHighest(_Symbol, _Period, MODE_HIGH, InpDonchianPeriod, 2);
+   int idxLow  = iLowest(_Symbol, _Period, MODE_LOW, InpDonchianPeriod, 2);
+   if(idxHigh < 0 || idxLow < 0) return;
+
+   double upper = iHigh(_Symbol, _Period, idxHigh);
+   double lower = iLow(_Symbol, _Period, idxLow);
+   if(upper <= 0.0 || lower <= 0.0) return;
+
+   // All data is now valid: this bar is processed exactly once.
+   lastBarTime = currentBar;
+
+   bool buySignal = (close1 > upper && close1 > ema && adx > InpAdxMin);
+   bool sellSignal = (close1 < lower && close1 < ema && adx > InpAdxMin);
+
+   PrintFormat("SIGNAL_EVALUATED | bar=%s | close=%.5f | upper=%.5f | lower=%.5f | EMA=%.5f | ADX=%.3f | ATR=%.5f | spread=%d | buy=%s | sell=%s",
+               TimeToString(iTime(_Symbol, _Period, 1)),
+               close1, upper, lower, ema, adx, atr,
+               (int)SymbolInfoInteger(_Symbol, SYMBOL_SPREAD),
+               buySignal ? "true" : "false",
+               sellSignal ? "true" : "false");
+
+   ulong ticket = 0;
+   ENUM_POSITION_TYPE type;
+   int positionCount = GetOwnedPositions(ticket, type);
+
+   if(positionCount > 1)
+     {
+      PrintFormat("POSITION_MANAGEMENT_BLOCKED_MULTIPLE | count=%d", positionCount);
+      return;
+     }
+
+   if(HasForeignPositionOnSymbol())
+     {
+      Print("POSITION_MANAGEMENT_BLOCKED_FOREIGN_NETTING_POSITION");
+      return;
+     }
+
+   bool hasPosition = (positionCount == 1);
+   if(hasPosition)
+     {
+      if(!PositionSelectByTicket(ticket))
+        {
+         Print("POSITION_SELECTION_FAILED");
+         return;
+        }
+
+      if((type == POSITION_TYPE_BUY && sellSignal) ||
+         (type == POSITION_TYPE_SELL && buySignal))
+        {
+         PrintFormat("CLOSE_REQUEST_SENT | ticket=%I64u | reason=opposite_signal", ticket);
+         bool closeLocal = trade.PositionClose(ticket);
+         LogTradeResult("POSITION_CLOSE_RESULT", closeLocal);
+
+         if(!closeLocal || !IsAcceptedRetcode(trade.ResultRetcode()))
+           {
+            Print("POSITION_CLOSE_REJECTED | opposite entry prohibited");
+            return;
+           }
+
+         if(PositionSelectByTicket(ticket))
+           {
+            Print("POSITION_CLOSE_NOT_CONFIRMED | opposite entry prohibited");
+            return;
+           }
+
+         PrintFormat("POSITION_CLOSE_CONFIRMED | ticket=%I64u", ticket);
+         hasPosition = false;
+        }
+      else
+        {
+         ManageTrailing(ticket, type, atr);
+         return;
+        }
+     }
+
+   if(!hasPosition) // no owned position remains
+     {
+      if(buySignal)
+         OpenPosition(ORDER_TYPE_BUY, atr);
+      else if(sellSignal)
+         OpenPosition(ORDER_TYPE_SELL, atr);
+      else
+         Print("NO_ENTRY_SIGNAL");
+     }
+  }
+//+------------------------------------------------------------------+
