@@ -41,6 +41,7 @@ bool     pendingLogIssued = false;
 ENUM_ORDER_TYPE pendingOrderType = ORDER_TYPE_BUY;
 double   pendingRequestedVolume = 0.0;
 double   pendingRequestedEntry = 0.0;
+double   pendingReportedFillPrice = 0.0;
 double   pendingRequestedSL = 0.0;
 ulong    pendingOrderTicket = 0;
 ulong    pendingDealTicket = 0;
@@ -309,7 +310,10 @@ bool ValidateConfirmedPosition(const ulong ticket)
    double tick = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
    bool sideOK = (actualType == expectedType);
    bool volumeOK = (step > 0.0 && actualVolume > 0.0 && actualVolume <= pendingRequestedVolume + step * 0.5);
-   bool priceOK = (actualPrice > 0.0 && MathIsValidNumber(actualPrice));
+   double referencePrice = (pendingReportedFillPrice > 0.0 ? pendingReportedFillPrice : pendingRequestedEntry);
+   double maxPriceDeviation = (pendingReportedFillPrice > 0.0 ? tick * 2.0 : 20.0 * _Point + (double)SymbolInfoInteger(_Symbol, SYMBOL_SPREAD) * _Point);
+   bool priceOK = (actualPrice > 0.0 && MathIsValidNumber(actualPrice) && referencePrice > 0.0 &&
+                   MathAbs(actualPrice - referencePrice) <= maxPriceDeviation);
    bool stopOK = (tick > 0.0 && actualSL > 0.0 && MathAbs(actualSL - pendingRequestedSL) <= tick * 0.5);
 
    PrintFormat("ENTRY_CONFIRM_CHECK | ticket=%I64u | side_ok=%s | volume_ok=%s | price_ok=%s | sl_ok=%s | actual_volume=%.8f | requested_volume=%.8f | open=%.*f | requested_entry=%.*f | SL=%.*f | requested_SL=%.*f",
@@ -320,8 +324,14 @@ bool ValidateConfirmedPosition(const ulong ticket)
 
    if(!sideOK || !volumeOK || !priceOK)
      {
+      PrintFormat("ENTRY_CONFIRMATION_FATAL_MISMATCH | ticket=%I64u | attempting emergency close", ticket);
+      bool mismatchCloseLocal = trade.PositionClose(ticket);
+      LogTradeResult("ENTRY_MISMATCH_CLOSE_RESULT", mismatchCloseLocal);
+      if(!PositionSelectByTicket(ticket))
+         PrintFormat("ENTRY_MISMATCH_CLOSE_CONFIRMED | ticket=%I64u", ticket);
+      else
+         PrintFormat("ENTRY_MISMATCH_POSITION_STILL_OPEN | ticket=%I64u", ticket);
       emergencyLock = true;
-      Print("ENTRY_CONFIRMATION_FATAL_MISMATCH | emergency lock enabled");
       return false;
      }
 
@@ -619,6 +629,7 @@ bool OpenPosition(const ENUM_ORDER_TYPE orderType, const double atr)
    pendingOrderType = orderType;
    pendingRequestedVolume = lots;
    pendingRequestedEntry = entry;
+   pendingReportedFillPrice = 0.0;
    pendingRequestedSL = sl;
    pendingOrderTicket = 0;
    pendingDealTicket = 0;
@@ -642,6 +653,7 @@ bool OpenPosition(const ENUM_ORDER_TYPE orderType, const double atr)
    Print("ORDER_ACCEPTED_BY_SERVER");
    pendingOrderTicket = trade.ResultOrder();
    pendingDealTicket = trade.ResultDeal();
+   pendingReportedFillPrice = trade.ResultPrice();
    pendingEntryTime = TimeCurrent();
 
    ulong ticket = 0;
