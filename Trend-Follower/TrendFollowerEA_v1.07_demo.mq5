@@ -296,6 +296,17 @@ double CommittedGeneration(const string prefix)
    return GlobalVariableGet(prefix + "GEN");
   }
 
+bool HasAnyRuntimeEvidence(const string prefix)
+  {
+   string known[] = {"VERSION", "COMMIT", "GEN", "PENDING", "EMERGENCY", "DDLATCH", "BASELINE",
+                     "ACTTIME", "TIME", "TYPE", "VOLUME", "ENTRY", "FILL", "SL", "ACTIVE",
+                     "ACTYPE", "ACVOL", "ACENTRY", "ACSL", "ORDER_LO", "ORDER_HI", "DEAL_LO",
+                     "DEAL_HI", "ACTICKET_LO", "ACTICKET_HI"};
+   for(int i = 0; i < ArraySize(known); i++)
+      if(GlobalVariableCheck(prefix + known[i])) return true;
+   return false;
+  }
+
 bool BackupRuntimeState()
   {
    if(MQLInfoInteger(MQL_TESTER) || stateVariablePrefix == "") return true;
@@ -412,15 +423,12 @@ void LoadRuntimeState()
    runtimeStateLoaded = false;
    runtimeStateEvidence = false;
    stateReadPrefix = "";
-   bool primaryVersion = GlobalVariableCheck(StateKey("VERSION"));
-   bool primaryCommit = GlobalVariableCheck(StateKey("COMMIT"));
    string backupA = stateVariablePrefix + "BACKUP_A_";
    string backupB = stateVariablePrefix + "BACKUP_B_";
    string legacyBackup = stateVariablePrefix + "BACKUP_";
-   runtimeStateEvidence = (primaryVersion || primaryCommit ||
-                           GlobalVariableCheck(backupA + "VERSION") || GlobalVariableCheck(backupA + "COMMIT") ||
-                           GlobalVariableCheck(backupB + "VERSION") || GlobalVariableCheck(backupB + "COMMIT") ||
-                           GlobalVariableCheck(legacyBackup + "VERSION") || GlobalVariableCheck(legacyBackup + "COMMIT"));
+   runtimeStateEvidence = (HasAnyRuntimeEvidence(stateVariablePrefix) ||
+                           HasAnyRuntimeEvidence(backupA) || HasAnyRuntimeEvidence(backupB) ||
+                           HasAnyRuntimeEvidence(legacyBackup));
    bool primaryValid = HasCommittedRuntimeState(stateVariablePrefix, false);
    if(!primaryValid)
      {
@@ -1537,7 +1545,7 @@ bool DetectExternalActivity()
       string symbol = HistoryDealGetString(deal, DEAL_SYMBOL);
       if(dealTime < controlStartTime) continue;
       if(dealType == DEAL_TYPE_BALANCE || dealType == DEAL_TYPE_CREDIT ||
-         (ulong)magic != InpMagic)
+         (ulong)magic != InpMagic || symbol != _Symbol)
         {
          clean = false;
          PrintFormat("EXTERNAL_ACTIVITY_DETECTED | deal=%I64u | symbol=%s | magic=%I64d | type=%d", deal, symbol, magic, dealType);
