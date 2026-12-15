@@ -206,6 +206,21 @@ bool IsRuntimeStatePublicationValid(const string prefix)
    return valid;
   }
 
+bool ValidStateNumber(const string prefix, const string suffix, const double minimum=0.0)
+  {
+   if(!GlobalVariableCheck(prefix + suffix)) return false;
+   double value = GlobalVariableGet(prefix + suffix);
+   return MathIsValidNumber(value) && value >= minimum;
+  }
+
+bool ValidStateInteger(const string prefix, const string suffix, const double minimum, const double maximum)
+  {
+   if(!GlobalVariableCheck(prefix + suffix)) return false;
+   double value = GlobalVariableGet(prefix + suffix);
+   return MathIsValidNumber(value) && value >= minimum && value <= maximum &&
+          MathAbs(value - MathRound(value)) <= 1e-9;
+  }
+
 bool HasCommittedRuntimeState(const string prefix, const bool requireGeneration=true)
   {
    string required[] = {"VERSION", "COMMIT", "PENDING", "EMERGENCY", "DDLATCH",
@@ -215,9 +230,26 @@ bool HasCommittedRuntimeState(const string prefix, const bool requireGeneration=
                         "ACTICKET_LO", "ACTICKET_HI"};
    for(int i = 0; i < ArraySize(required); i++)
       if(!GlobalVariableCheck(prefix + required[i])) return false;
-   return (GlobalVariableGet(prefix + "VERSION") == 1.0 &&
-           GlobalVariableGet(prefix + "COMMIT") == 1.0 &&
-           (!requireGeneration || GlobalVariableCheck(prefix + "GEN")));
+   if(GlobalVariableGet(prefix + "VERSION") != 1.0 || GlobalVariableGet(prefix + "COMMIT") != 1.0) return false;
+   if(requireGeneration && !ValidStateNumber(prefix, "GEN")) return false;
+   if(GlobalVariableCheck(prefix + "GEN") && !ValidStateNumber(prefix, "GEN")) return false;
+   if(!ValidStateInteger(prefix, "PENDING", 0.0, 1.0) ||
+      !ValidStateInteger(prefix, "EMERGENCY", 0.0, 1.0) ||
+      !ValidStateInteger(prefix, "DDLATCH", 0.0, 1.0) ||
+      !ValidStateInteger(prefix, "ACTIVE", 0.0, 1.0)) return false;
+   if(!ValidStateInteger(prefix, "ACTTIME", 0.0, 4102444800.0) ||
+      !ValidStateInteger(prefix, "TIME", 0.0, 4102444800.0)) return false;
+   if(!ValidStateInteger(prefix, "TYPE", 0.0, 1.0) ||
+      !ValidStateNumber(prefix, "VOLUME") || !ValidStateNumber(prefix, "ENTRY") ||
+      !ValidStateNumber(prefix, "FILL") || !ValidStateNumber(prefix, "SL") ||
+      !ValidStateInteger(prefix, "ACTYPE", 0.0, 1.0) ||
+      !ValidStateNumber(prefix, "ACVOL") || !ValidStateNumber(prefix, "ACENTRY") ||
+      !ValidStateNumber(prefix, "ACSL")) return false;
+   string ticketParts[] = {"ORDER_LO", "ORDER_HI", "DEAL_LO", "DEAL_HI",
+                           "ACTICKET_LO", "ACTICKET_HI"};
+   for(int i = 0; i < ArraySize(ticketParts); i++)
+      if(!ValidStateInteger(prefix, ticketParts[i], 0.0, 4294967295.0)) return false;
+   return true;
   }
 
 double CommittedGeneration(const string prefix)
@@ -1409,7 +1441,9 @@ void ReleaseInstanceLease()
 bool DetectExternalActivity()
   {
    datetime now = TimeCurrent();
-   if(externalActivitySince <= 0) externalActivitySince = now;
+   // No broker-side publication delay is assumed. Re-scan the full available
+   // account history instead of advancing a lossy time watermark.
+   externalActivitySince = 0;
    if(!HistorySelect(externalActivitySince, now))
      {
       externalActivityDetected = true;
@@ -1451,9 +1485,9 @@ bool DetectExternalActivity()
      }
    else
      {
-      // Local observation cut with overlap. Never move beyond the last second
-      // examined; the overlap catches delayed deals and avoids inverted ranges.
-      externalActivitySince = (now > 2 ? now - 2 : 0);
+      // Keep the cursor at the conservative lower bound. The next call scans
+      // the complete available history again; repeated reads are intentional.
+      externalActivitySince = 0;
      }
    if(!SaveRuntimeState())
      {
