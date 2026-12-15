@@ -450,13 +450,35 @@ bool LoadPeakEquity()
      }
 
    peakVariableName = BuildPeakVariableName();
-   if(GlobalVariableCheck(peakVariableName))
+   bool peakExists = GlobalVariableCheck(peakVariableName);
+   bool runtimeEvidence = (GlobalVariableCheck(StateKey("VERSION")) ||
+                           GlobalVariableCheck(StateKey("COMMIT")));
+   if(!peakExists && runtimeEvidence)
+     {
+      peakPersistenceHealthy = false;
+      emergencyLock = true;
+      if(!runtimeStateCorrupt) SaveRuntimeState();
+      Print("DD_PEAK_MISSING_WITH_RUNTIME_STATE | not reinitialized; manual review required");
+      return false;
+     }
+   if(peakExists)
      {
       peakEquity = GlobalVariableGet(peakVariableName);
+      if(peakEquity <= 0.0 || !MathIsValidNumber(peakEquity))
+        {
+         peakPersistenceHealthy = false;
+         emergencyLock = true;
+         if(!runtimeStateCorrupt) SaveRuntimeState();
+         Print("DD_PEAK_CORRUPT | not reinitialized; manual review required");
+         return false;
+        }
       if(peakEquity < equity) peakEquity = equity;
      }
    else
+     {
       peakEquity = equity;
+      Print("DD_PEAK_INITIALIZED_FIRST_RUN");
+     }
 
    bool written = GlobalVariableSet(peakVariableName, peakEquity);
    GlobalVariablesFlush();
@@ -1299,9 +1321,9 @@ int OnInit()
    string stateIdentity = StringFormat("%I64d|%s|%s|%d|%I64u", AccountInfoInteger(ACCOUNT_LOGIN), AccountInfoString(ACCOUNT_SERVER), _Symbol, (int)_Period, InpMagic);
    stateVariablePrefix = "TF107_DEMO_STATE_" + StringFormat("%08X_", HashString(stateIdentity));
    bool hadRuntimeState = (GlobalVariableCheck(StateKey("VERSION")) || GlobalVariableCheck(StateKey("COMMIT")));
+   LoadRuntimeState();
    if(!LoadPeakEquity())
       Print("INIT_PEAK_PERSISTENCE_FAILED | emergency lock active");
-   LoadRuntimeState();
    if(externalActivitySince <= 0) externalActivitySince = TimeCurrent();
    if(!DetectExternalActivity())
       Print("INIT_EXTERNAL_ACTIVITY_CHECK_FAILED | emergency lock active");
