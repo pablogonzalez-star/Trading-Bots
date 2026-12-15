@@ -54,6 +54,8 @@ string   stateReadPrefix = "";
 double   runtimeStateGeneration = 0.0;
 bool     activePositionSnapshot = false;
 bool     runtimeStateCorrupt = false;
+bool     runtimeStateLoaded = false;
+bool     runtimeStateEvidence = false;
 bool     drawdownLatched = false;
 datetime externalActivitySince = 0;
 datetime controlStartTime = 0;
@@ -407,14 +409,21 @@ bool SaveRuntimeState()
 void LoadRuntimeState()
   {
    if(MQLInfoInteger(MQL_TESTER)) return;
+   runtimeStateLoaded = false;
+   runtimeStateEvidence = false;
    stateReadPrefix = "";
    bool primaryVersion = GlobalVariableCheck(StateKey("VERSION"));
    bool primaryCommit = GlobalVariableCheck(StateKey("COMMIT"));
+   string backupA = stateVariablePrefix + "BACKUP_A_";
+   string backupB = stateVariablePrefix + "BACKUP_B_";
+   string legacyBackup = stateVariablePrefix + "BACKUP_";
+   runtimeStateEvidence = (primaryVersion || primaryCommit ||
+                           GlobalVariableCheck(backupA + "VERSION") || GlobalVariableCheck(backupA + "COMMIT") ||
+                           GlobalVariableCheck(backupB + "VERSION") || GlobalVariableCheck(backupB + "COMMIT") ||
+                           GlobalVariableCheck(legacyBackup + "VERSION") || GlobalVariableCheck(legacyBackup + "COMMIT"));
    bool primaryValid = HasCommittedRuntimeState(stateVariablePrefix, false);
    if(!primaryValid)
      {
-      string backupA = stateVariablePrefix + "BACKUP_A_";
-      string backupB = stateVariablePrefix + "BACKUP_B_";
       string backupPrefix = "";
       bool backupAValid = HasCommittedRuntimeState(backupA, false);
       bool backupBValid = HasCommittedRuntimeState(backupB, false);
@@ -425,7 +434,6 @@ void LoadRuntimeState()
       else
         {
          // Compatibility with the single-backup format from the earlier patch.
-         string legacyBackup = stateVariablePrefix + "BACKUP_";
          if(HasCommittedRuntimeState(legacyBackup, false)) backupPrefix = legacyBackup;
         }
       if(backupPrefix != "")
@@ -433,7 +441,14 @@ void LoadRuntimeState()
          stateReadPrefix = backupPrefix;
          Print("RUNTIME_STATE_RECOVERED_FROM_BACKUP | primary state unavailable");
         }
-      else if(!primaryVersion && !primaryCommit) return;
+      else
+        {
+         runtimeStateCorrupt = runtimeStateEvidence;
+         emergencyLock = runtimeStateEvidence;
+         if(runtimeStateEvidence)
+            Print("RUNTIME_STATE_CORRUPT | no complete candidate available; manual review required");
+         return;
+        }
      }
    bool hasVersion = GlobalVariableCheck(StateKey("VERSION"));
    bool hasCommit = GlobalVariableCheck(StateKey("COMMIT"));
@@ -504,6 +519,7 @@ void LoadRuntimeState()
    activePositionEntry = GlobalVariableGet(StateKey("ACENTRY"));
    activePositionSL = GlobalVariableGet(StateKey("ACSL"));
    runtimeStateGeneration = GlobalVariableCheck(StateKey("GEN")) ? GlobalVariableGet(StateKey("GEN")) : 0.0;
+   runtimeStateLoaded = true;
    PrintFormat("RUNTIME_STATE_RECOVERED | pending=%s | emergency_lock=%s | order=%I64u | deal=%I64u",
                pendingEntryConfirmation ? "true" : "false", emergencyLock ? "true" : "false",
                pendingOrderTicket, pendingDealTicket);
@@ -1582,11 +1598,10 @@ int OnInit()
 
    string stateIdentity = StringFormat("%I64d|%s|%s|%d|%I64u", AccountInfoInteger(ACCOUNT_LOGIN), AccountInfoString(ACCOUNT_SERVER), _Symbol, (int)_Period, InpMagic);
    stateVariablePrefix = "TF107_DEMO_STATE_" + StringFormat("%08X_", HashString(stateIdentity));
-   bool hadRuntimeState = (GlobalVariableCheck(StateKey("VERSION")) || GlobalVariableCheck(StateKey("COMMIT")));
    LoadRuntimeState();
    if(!LoadPeakEquity())
       Print("INIT_PEAK_PERSISTENCE_FAILED | emergency lock active");
-   if(!hadRuntimeState) controlStartTime = TimeCurrent();
+   if(!runtimeStateLoaded && !runtimeStateEvidence) controlStartTime = TimeCurrent();
    if(controlStartTime <= 0)
      {
       runtimeStateCorrupt = true;
@@ -1637,7 +1652,7 @@ int OnInit()
       Print("INIT_WARNING_FOREIGN_NETTING_POSITION | entries on this symbol will be blocked");
       SetEmergencyLock(true);
      }
-   if(!hadRuntimeState && owned == 0 && !runtimeStateCorrupt) SaveRuntimeState();
+   if(!runtimeStateLoaded && !runtimeStateEvidence && owned == 0 && !runtimeStateCorrupt) SaveRuntimeState();
    if(emergencyLock) Print("INIT_EMERGENCY_LOCK_ACTIVE | trading remains blocked after restart");
 
    PrintFormat("TrendFollower v1.07 DEMO initialized | symbol=%s | timeframe=%s | magic=%I64u | strategy parameters unchanged",
