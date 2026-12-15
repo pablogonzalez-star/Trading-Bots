@@ -55,6 +55,7 @@ bool     runtimeStateCorrupt = false;
 bool     drawdownLatched = false;
 datetime externalActivitySince = 0;
 bool     externalActivityDetected = false;
+bool     peakPersistenceHealthy = true;
 string   instanceLeaseKey = "";
 double   instanceToken = 0.0;
 bool     instanceLeaseOwned = false;
@@ -438,14 +439,14 @@ bool ValidateRecoveredPosition(const ulong ticket)
 //+------------------------------------------------------------------+
 //| Peak equity persistence: tester state is isolated per run.       |
 //+------------------------------------------------------------------+
-void LoadPeakEquity()
+bool LoadPeakEquity()
   {
    double equity = AccountInfoDouble(ACCOUNT_EQUITY);
    if(MQLInfoInteger(MQL_TESTER))
      {
       peakEquity = equity;
       PrintFormat("DD_INIT | TESTER isolated run | initial equity=%.2f", equity);
-      return;
+      return true;
      }
 
    peakVariableName = BuildPeakVariableName();
@@ -457,23 +458,49 @@ void LoadPeakEquity()
    else
       peakEquity = equity;
 
-   GlobalVariableSet(peakVariableName, peakEquity);
+   bool written = GlobalVariableSet(peakVariableName, peakEquity);
+   GlobalVariablesFlush();
+   bool verified = (written && GlobalVariableCheck(peakVariableName) &&
+                    MathAbs(GlobalVariableGet(peakVariableName) - peakEquity) <= 1e-9);
+   if(!verified)
+     {
+      peakPersistenceHealthy = false;
+      emergencyLock = true;
+      SaveRuntimeState();
+      Print("DD_PEAK_PERSISTENCE_FAILED | entries blocked; manual review required");
+      return false;
+     }
    PrintFormat("DD_INIT | persistent key=%s | equity=%.2f | peak=%.2f",
                peakVariableName, equity, peakEquity);
+   return true;
   }
 
 //+------------------------------------------------------------------+
 void UpdatePeakEquity()
   {
+   if(!peakPersistenceHealthy) return;
    double equity = AccountInfoDouble(ACCOUNT_EQUITY);
    if(equity <= 0.0 || !MathIsValidNumber(equity)) return;
 
    if(equity > peakEquity)
      {
-      peakEquity = equity;
+      double candidate = equity;
       if(!MQLInfoInteger(MQL_TESTER) && peakVariableName != "")
-         GlobalVariableSet(peakVariableName, peakEquity);
-      if(!MQLInfoInteger(MQL_TESTER)) GlobalVariablesFlush();
+        {
+         bool written = GlobalVariableSet(peakVariableName, candidate);
+         GlobalVariablesFlush();
+         bool verified = (written && GlobalVariableCheck(peakVariableName) &&
+                          MathAbs(GlobalVariableGet(peakVariableName) - candidate) <= 1e-9);
+         if(!verified)
+           {
+            peakPersistenceHealthy = false;
+            emergencyLock = true;
+            SaveRuntimeState();
+            Print("DD_PEAK_UPDATE_FAILED | entries blocked; manual review required");
+            return;
+           }
+        }
+      peakEquity = candidate;
      }
   }
 
@@ -827,20 +854,40 @@ void ReconcilePendingEntry()
 
    if(pendingEntryTime == 0 || (TimeCurrent() - pendingEntryTime) < timeoutSeconds) return;
 
-   bool historyEvidence = false;
-   if(HistorySelect(pendingEntryTime - 120, TimeCurrent() + 60))
+   if(!HistorySelect(pendingEntryTime - 120, TimeCurrent() + 60))
      {
-      if(pendingOrderTicket > 0 && HistoryOrderSelect(pendingOrderTicket)) historyEvidence = true;
-      if(pendingDealTicket > 0 && HistoryDealSelect(pendingDealTicket)) historyEvidence = true;
+      SetEmergencyLock(true);
+      Print("PENDING_RECONCILIATION_HISTORY_UNAVAILABLE | manual review required");
+      return;
      }
-   if(historyEvidence)
+
+   bool readComplete = true;
+   double matchedDealVolume = 0.0;
+   int deals = HistoryDealsTotal();
+   for(int k=0; k<deals; k++)
      {
-      PrintFormat("PENDING_ENTRY_RESOLVED_NO_OPEN_POSITION | order=%I64u | deal=%I64u | no automatic resend",
-                  pendingOrderTicket, pendingDealTicket);
+      ulong dealTicket = HistoryDealGetTicket(k);
+      if(dealTicket == 0) { readComplete = false; break; }
+      ulong dealOrder = (ulong)HistoryDealGetInteger(dealTicket, DEAL_ORDER);
+      if(pendingOrderTicket > 0 && dealOrder == pendingOrderTicket)
+         matchedDealVolume += HistoryDealGetDouble(dealTicket, DEAL_VOLUME);
+     }
+   bool orderKnown = (pendingOrderTicket > 0 && HistoryOrderSelect(pendingOrderTicket));
+   ENUM_ORDER_STATE orderState = ORDER_STATE_STARTED;
+   if(orderKnown) orderState = (ENUM_ORDER_STATE)HistoryOrderGetInteger(pendingOrderTicket, ORDER_STATE);
+   bool terminalRejected = (orderKnown &&
+      (orderState == ORDER_STATE_CANCELED || orderState == ORDER_STATE_REJECTED ||
+       orderState == ORDER_STATE_EXPIRED));
+   if(readComplete && orderKnown && terminalRejected && matchedDealVolume <= 0.0)
+     {
+      PrintFormat("PENDING_ENTRY_RECONCILED_REJECTED | order=%I64u | state=%d | no deals; no automatic resend",
+                  pendingOrderTicket, orderState);
       ClearPendingRuntimeState();
       return;
      }
 
+   // A filled/partial order or any non-terminal evidence needs position/deal
+   // reconciliation. A ticket alone is never enough to clear the intent.
    SetEmergencyLock(true);
    if(!pendingLogIssued)
      {
@@ -1156,7 +1203,14 @@ bool DetectExternalActivity()
    for(int i=0; i<total; i++)
      {
       ulong deal = HistoryDealGetTicket(i);
-      if(deal == 0) continue;
+      if(deal == 0)
+        {
+         externalActivityDetected = true;
+         emergencyLock = true;
+         Print("EXTERNAL_ACTIVITY_HISTORY_READ_FAILED | entries blocked; manual review required");
+         SaveRuntimeState();
+         return false;
+        }
       long dealType = HistoryDealGetInteger(deal, DEAL_TYPE);
       long magic = HistoryDealGetInteger(deal, DEAL_MAGIC);
       string symbol = HistoryDealGetString(deal, DEAL_SYMBOL);
@@ -1219,7 +1273,8 @@ int OnInit()
    string stateIdentity = StringFormat("%I64d|%s|%s|%d|%I64u", AccountInfoInteger(ACCOUNT_LOGIN), AccountInfoString(ACCOUNT_SERVER), _Symbol, (int)_Period, InpMagic);
    stateVariablePrefix = "TF107_DEMO_STATE_" + StringFormat("%08X_", HashString(stateIdentity));
    bool hadRuntimeState = (GlobalVariableCheck(StateKey("VERSION")) || GlobalVariableCheck(StateKey("COMMIT")));
-   LoadPeakEquity();
+   if(!LoadPeakEquity())
+      Print("INIT_PEAK_PERSISTENCE_FAILED | emergency lock active");
    LoadRuntimeState();
    if(externalActivitySince <= 0) externalActivitySince = TimeCurrent();
    if(!DetectExternalActivity())
