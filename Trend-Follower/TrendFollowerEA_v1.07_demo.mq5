@@ -27,8 +27,6 @@ input double InpMaxDrawdownPct = 15.0;
 input int    InpMaxSpread      = 30;
 input ulong  InpMagic          = 20260101;
 
-input group "Control DEMO"
-input bool   InpManualLeaseReset = false;
 
 //--- Runtime state
 CTrade   trade;
@@ -1127,16 +1125,10 @@ bool AcquireInstanceLease()
    if(instanceToken <= 0.0) instanceToken = 1.0;
    if(!GlobalVariableCheck(instanceLeaseKey))
       GlobalVariableSet(instanceLeaseKey, 0.0);
-   else if(InpManualLeaseReset)
-     {
-      PrintFormat("MANUAL_LEASE_RESET_REQUESTED | lease=%s | operator must confirm no other instance is active", instanceLeaseKey);
-      GlobalVariableSet(instanceLeaseKey, 0.0);
-      GlobalVariablesFlush();
-     }
    if(GlobalVariableSetOnCondition(instanceLeaseKey, instanceToken, 0.0))
      { instanceLeaseOwned = true; GlobalVariablesFlush(); return true; }
    double current = GlobalVariableGet(instanceLeaseKey);
-   PrintFormat("INIT_FAILED_DUPLICATE_OR_ABANDONED_LEASE | lease=%s | existing_token=%.0f | set InpManualLeaseReset only after manual confirmation", instanceLeaseKey, current);
+   PrintFormat("INIT_FAILED_DUPLICATE_OR_ABANDONED_LEASE | lease=%s | existing_token=%.0f | stop all instances, delete this Global Variable manually, then restart", instanceLeaseKey, current);
    return false;
   }
 
@@ -1183,9 +1175,9 @@ bool DetectExternalActivity()
      }
    else
      {
-      // This is a local observation cut, not a broker-side universal watermark.
-      // Advance only after HistorySelect returned successfully.
-      externalActivitySince = now + 1;
+      // Local observation cut with overlap. Never move beyond the last second
+      // examined; the overlap catches delayed deals and avoids inverted ranges.
+      externalActivitySince = (now > 2 ? now - 2 : 0);
      }
    SaveRuntimeState();
    return clean;
