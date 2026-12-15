@@ -286,7 +286,7 @@ void LoadRuntimeState()
       return;
      }
    pendingEntryConfirmation = (GlobalVariableGet(StateKey("PENDING")) > 0.5);
-   emergencyLock = (GlobalVariableCheck(StateKey("EMERGENCY")) && GlobalVariableGet(StateKey("EMERGENCY")) > 0.5);
+   emergencyLock = emergencyLock || (GlobalVariableCheck(StateKey("EMERGENCY")) && GlobalVariableGet(StateKey("EMERGENCY")) > 0.5);
    drawdownLatched = (GlobalVariableGet(StateKey("DDLATCH")) > 0.5);
    externalActivitySince = (datetime)GlobalVariableGet(StateKey("ACTTIME"));
    pendingEntryTime = (datetime)GlobalVariableGet(StateKey("TIME"));
@@ -629,6 +629,11 @@ bool TradingAllowed()
            " | DD: ", DoubleToString(ddPct, 2), "%");
 
    UpdateDrawdownState();
+   if(!peakPersistenceHealthy)
+     {
+      Print("ENTRY_BLOCKED_PEAK_PERSISTENCE_UNHEALTHY");
+      return false;
+     }
    if(drawdownLatched || drawdownState == DD_BLOCKED) return false;
 
    if(!TradingEnvironmentAllowed())
@@ -1063,6 +1068,11 @@ void ManageTrailing(const ulong ticket, const ENUM_POSITION_TYPE type,
 //+------------------------------------------------------------------+
 bool OpenPosition(const ENUM_ORDER_TYPE orderType, const double atr)
   {
+   if(!peakPersistenceHealthy)
+     {
+      Print("ENTRY_BLOCKED_PEAK_PERSISTENCE_UNHEALTHY");
+      return false;
+     }
    if(!TradingAllowed()) return false;
 
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
@@ -1142,7 +1152,12 @@ bool OpenPosition(const ENUM_ORDER_TYPE orderType, const double atr)
    pendingDealTicket = trade.ResultDeal();
    pendingReportedFillPrice = trade.ResultPrice();
    pendingEntryTime = TimeCurrent();
-   SaveRuntimeState();
+   if(!SaveRuntimeState())
+     {
+      emergencyLock = true;
+      Print("ORDER_ACCEPTED_STATE_PERSIST_FAILED | manual reconciliation required");
+      return false;
+     }
 
    ulong ticket = 0;
    ENUM_POSITION_TYPE type;
@@ -1152,13 +1167,24 @@ bool OpenPosition(const ENUM_ORDER_TYPE orderType, const double atr)
       // Reconcile on the next tick so an active remainder order is detected
       // before a partial execution is accepted as final.
       pendingEntryConfirmation = true;
-      SaveRuntimeState();
+      if(!SaveRuntimeState())
+        {
+         emergencyLock = true;
+         Print("PENDING_STATE_PERSIST_FAILED | manual reconciliation required");
+         return false;
+        }
       return true;
      }
 
    // Do not resend an accepted request just because the position is not
    // visible yet. Wait for confirmation to avoid duplicate exposure.
    pendingEntryConfirmation = true;
+   if(!SaveRuntimeState())
+     {
+      emergencyLock = true;
+      Print("PENDING_STATE_PERSIST_FAILED | manual reconciliation required");
+      return false;
+     }
    Print("ORDER_ACCEPTED_NOT_YET_CONFIRMED | reconciliation timeout=30s | no automatic resend");
    return true;
   }
