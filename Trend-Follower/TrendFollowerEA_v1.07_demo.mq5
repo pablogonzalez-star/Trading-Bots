@@ -51,6 +51,12 @@ string   peakVariableName = "";
 string   stateVariablePrefix = "";
 bool     activePositionSnapshot = false;
 bool     runtimeStateCorrupt = false;
+bool     drawdownLatched = false;
+datetime externalActivitySince = 0;
+bool     externalActivityDetected = false;
+string   instanceLeaseKey = "";
+double   instanceToken = 0.0;
+bool     instanceLeaseOwned = false;
 ulong    activePositionTicket = 0;
 ENUM_POSITION_TYPE activePositionType = POSITION_TYPE_BUY;
 double   activePositionVolume = 0.0;
@@ -74,16 +80,12 @@ uint HashString(const string value)
 //+------------------------------------------------------------------+
 string BuildPeakVariableName()
   {
-   string identity = StringFormat("%I64d|%s|%s|%d|%I64u|%s",
+   string identity = StringFormat("%I64d|%s|%s",
                                   AccountInfoInteger(ACCOUNT_LOGIN),
                                   AccountInfoString(ACCOUNT_SERVER),
-                                  _Symbol,
-                                  (int)_Period,
-                                  InpMagic,
                                   MQLInfoInteger(MQL_TESTER) ? "TESTER" : "TERMINAL");
-   // Keep the peak-equity namespace compatible with v1.03 so an upgrade
-   // cannot reset the historical drawdown reference.
-   return "TF103_PEAK_" + StringFormat("%08X", HashString(identity));
+   // DEMO drawdown is account-wide, not chart-, symbol- or Magic-specific.
+   return "TF107_DEMO_ACCOUNT_PEAK_" + StringFormat("%08X", HashString(identity));
   }
 
 //+------------------------------------------------------------------+
@@ -158,6 +160,23 @@ bool LoadTicket(const string key, ulong &value)
    return true;
   }
 
+bool VerifyRuntimeStatePublication()
+  {
+   if(!GlobalVariableCheck(StateKey("VERSION")) ||
+      !GlobalVariableCheck(StateKey("COMMIT")) ||
+      GlobalVariableGet(StateKey("VERSION")) != 1.0 ||
+      GlobalVariableGet(StateKey("COMMIT")) != 1.0) return false;
+   string fields[] = {"PENDING","EMERGENCY","DDLATCH","ACTTIME","TIME",
+                      "TYPE","VOLUME","ENTRY","FILL","SL","ACTIVE",
+                      "ACTYPE","ACVOL","ACENTRY","ACSL"};
+   for(int i=0; i<ArraySize(fields); i++)
+      if(!GlobalVariableCheck(StateKey(fields[i]))) return false;
+   ulong ignored = 0;
+   if(!LoadTicket("ORDER", ignored) || !LoadTicket("DEAL", ignored) ||
+      !LoadTicket("ACTICKET", ignored)) return false;
+   return true;
+  }
+
 bool SaveRuntimeState()
   {
    if(MQLInfoInteger(MQL_TESTER) || stateVariablePrefix == "") return true;
@@ -169,6 +188,8 @@ bool SaveRuntimeState()
    ok = SetStateValue("VERSION", 1.0) && ok;
    ok = SetStateValue("PENDING", pendingEntryConfirmation ? 1.0 : 0.0) && ok;
    ok = SetStateValue("EMERGENCY", emergencyLock ? 1.0 : 0.0) && ok;
+   ok = SetStateValue("DDLATCH", drawdownLatched ? 1.0 : 0.0) && ok;
+   ok = SetStateValue("ACTTIME", (double)externalActivitySince) && ok;
    ok = SetStateValue("TIME", (double)pendingEntryTime) && ok;
    ok = SaveTicket("ORDER", pendingOrderTicket) && ok;
    ok = SaveTicket("DEAL", pendingDealTicket) && ok;
@@ -191,6 +212,16 @@ bool SaveRuntimeState()
       SetStateValue("COMMIT", 0.0);
       GlobalVariablesFlush();
       Print("RUNTIME_STATE_WRITE_FAILED | state left uncommitted; emergency lock enabled");
+      return false;
+     }
+   GlobalVariablesFlush();
+   if(!VerifyRuntimeStatePublication())
+     {
+      runtimeStateCorrupt = true;
+      emergencyLock = true;
+      SetStateValue("COMMIT", 0.0);
+      GlobalVariablesFlush();
+      Print("RUNTIME_STATE_VERIFY_FAILED | commit not verified; emergency lock enabled");
       return false;
      }
    return true;
@@ -218,6 +249,8 @@ void LoadRuntimeState()
       return;
      }
    if(!GlobalVariableCheck(StateKey("EMERGENCY")) ||
+      !GlobalVariableCheck(StateKey("DDLATCH")) ||
+      !GlobalVariableCheck(StateKey("ACTTIME")) ||
       !GlobalVariableCheck(StateKey("TIME")) ||
       !GlobalVariableCheck(StateKey("TYPE")) ||
       !GlobalVariableCheck(StateKey("VOLUME")) ||
@@ -237,6 +270,8 @@ void LoadRuntimeState()
      }
    pendingEntryConfirmation = (GlobalVariableGet(StateKey("PENDING")) > 0.5);
    emergencyLock = (GlobalVariableCheck(StateKey("EMERGENCY")) && GlobalVariableGet(StateKey("EMERGENCY")) > 0.5);
+   drawdownLatched = (GlobalVariableGet(StateKey("DDLATCH")) > 0.5);
+   externalActivitySince = (datetime)GlobalVariableGet(StateKey("ACTTIME"));
    pendingEntryTime = (datetime)GlobalVariableGet(StateKey("TIME"));
    if(!LoadTicket("ORDER", pendingOrderTicket) || !LoadTicket("DEAL", pendingDealTicket))
      {
@@ -430,15 +465,16 @@ void UpdatePeakEquity()
 void UpdateDrawdownState()
   {
    double ddPct = CurrentDrawdownPct();
-   if(ddPct >= InpMaxDrawdownPct)
+   if(ddPct >= InpMaxDrawdownPct && !drawdownLatched)
      {
-      if(drawdownState != DD_BLOCKED)
-         PrintFormat("DRAWDOWN_TRANSITION | state=BLOCKED | dd=%.4f%% | limit=%.4f%%", ddPct, InpMaxDrawdownPct);
+      drawdownLatched = true;
       drawdownState = DD_BLOCKED;
+      PrintFormat("DRAWDOWN_TRANSITION | state=BLOCKED_LATCHED | dd=%.4f%% | limit=%.4f%%", ddPct, InpMaxDrawdownPct);
+      SaveRuntimeState();
      }
-   else if(drawdownState == DD_BLOCKED)
+   if(drawdownLatched)
      {
-      // DEMO safety policy: once latched, drawdown never auto-recovers.
+      drawdownState = DD_BLOCKED;
       PrintFormat("DRAWDOWN_LATCHED | dd=%.4f%% | limit=%.4f%% | manual review required", ddPct, InpMaxDrawdownPct);
      }
   }
@@ -546,7 +582,7 @@ bool TradingAllowed()
            " | DD: ", DoubleToString(ddPct, 2), "%");
 
    UpdateDrawdownState();
-   if(drawdownState == DD_BLOCKED) return false;
+   if(drawdownLatched || drawdownState == DD_BLOCKED) return false;
 
    if(!TradingEnvironmentAllowed())
      {
@@ -1060,6 +1096,57 @@ bool OpenPosition(const ENUM_ORDER_TYPE orderType, const double atr)
    return true;
   }
 
+bool AcquireInstanceLease()
+  {
+   string identity = StringFormat("%I64d|%s|%s|%I64u", AccountInfoInteger(ACCOUNT_LOGIN),
+                                  AccountInfoString(ACCOUNT_SERVER), _Symbol, InpMagic);
+   instanceLeaseKey = "TF107_DEMO_LEASE_" + StringFormat("%08X", HashString(identity));
+   instanceToken = (double)GetTickCount();
+   if(instanceToken <= 0.0) instanceToken = 1.0;
+   if(!GlobalVariableCheck(instanceLeaseKey)) GlobalVariableSet(instanceLeaseKey, 0.0);
+   if(GlobalVariableSetOnCondition(instanceLeaseKey, instanceToken, 0.0))
+     { instanceLeaseOwned = true; GlobalVariablesFlush(); return true; }
+   double current = GlobalVariableGet(instanceLeaseKey);
+   if(current == instanceToken) { instanceLeaseOwned = true; return true; }
+   PrintFormat("INIT_FAILED_DUPLICATE_INSTANCE | lease=%s | existing_token=%.0f", instanceLeaseKey, current);
+   return false;
+  }
+
+void ReleaseInstanceLease()
+  {
+   if(instanceLeaseOwned && instanceLeaseKey != "")
+      GlobalVariableSetOnCondition(instanceLeaseKey, 0.0, instanceToken);
+   instanceLeaseOwned = false;
+  }
+
+bool DetectExternalActivity()
+  {
+   datetime now = TimeCurrent();
+   if(externalActivitySince <= 0) externalActivitySince = now;
+   if(!HistorySelect(externalActivitySince, now))
+     { Print("EXTERNAL_ACTIVITY_UNKNOWN | history unavailable; entries blocked"); return false; }
+   bool clean = true;
+   int total = HistoryDealsTotal();
+   for(int i=0; i<total; i++)
+     {
+      ulong deal = HistoryDealGetTicket(i);
+      if(deal == 0) continue;
+      long dealType = HistoryDealGetInteger(deal, DEAL_TYPE);
+      long magic = HistoryDealGetInteger(deal, DEAL_MAGIC);
+      string symbol = HistoryDealGetString(deal, DEAL_SYMBOL);
+      if(dealType == DEAL_TYPE_BALANCE || dealType == DEAL_TYPE_CREDIT ||
+         (symbol == _Symbol && (ulong)magic != InpMagic))
+        {
+         clean = false;
+         PrintFormat("EXTERNAL_ACTIVITY_DETECTED | deal=%I64u | symbol=%s | magic=%I64d | type=%d", deal, symbol, magic, dealType);
+        }
+     }
+   externalActivitySince = now + 1;
+   if(!clean) { externalActivityDetected = true; SetEmergencyLock(true); }
+   SaveRuntimeState();
+   return clean;
+  }
+
 //+------------------------------------------------------------------+
 //| OnInit                                                           |
 //+------------------------------------------------------------------+
@@ -1089,11 +1176,17 @@ int OnInit()
    trade.SetTypeFillingBySymbol(_Symbol);
    trade.SetAsyncMode(false);
 
+   if((ENUM_ACCOUNT_MARGIN_MODE)AccountInfoInteger(ACCOUNT_MARGIN_MODE) != ACCOUNT_MARGIN_MODE_RETAIL_HEDGING)
+     { Print("INIT_FAILED_ACCOUNT_NOT_HEDGING"); return INIT_FAILED; }
+   if(!AcquireInstanceLease()) return INIT_FAILED;
+
    string stateIdentity = StringFormat("%I64d|%s|%s|%d|%I64u", AccountInfoInteger(ACCOUNT_LOGIN), AccountInfoString(ACCOUNT_SERVER), _Symbol, (int)_Period, InpMagic);
    stateVariablePrefix = "TF107_DEMO_STATE_" + StringFormat("%08X_", HashString(stateIdentity));
    bool hadRuntimeState = (GlobalVariableCheck(StateKey("VERSION")) || GlobalVariableCheck(StateKey("COMMIT")));
    LoadPeakEquity();
    LoadRuntimeState();
+   if(externalActivitySince <= 0) externalActivitySince = TimeCurrent();
+   DetectExternalActivity();
    lastBarTime = iTime(_Symbol, _Period, 0);
 
    ulong ticket = 0;
@@ -1150,6 +1243,7 @@ void OnDeinit(const int reason)
    if(hEma != INVALID_HANDLE) IndicatorRelease(hEma);
    if(hAdx != INVALID_HANDLE) IndicatorRelease(hAdx);
    if(hAtr != INVALID_HANDLE) IndicatorRelease(hAtr);
+   ReleaseInstanceLease();
    Comment("");
   }
 
@@ -1160,6 +1254,7 @@ void OnTick()
   {
    UpdatePeakEquity();
    UpdateDrawdownState();
+   DetectExternalActivity();
 
    // Even while emergency-locked, keep reconciling an accepted request so a
    // late-arriving position is still validated/protected after restart.
