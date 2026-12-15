@@ -46,9 +46,13 @@ double   pendingReportedFillPrice = 0.0;
 double   pendingRequestedSL = 0.0;
 ulong    pendingOrderTicket = 0;
 ulong    pendingDealTicket = 0;
+bool     emergencyClosePending = false;
+ulong    emergencyCloseTicket = 0;
 enum DD_STATE { DD_NORMAL=0, DD_BLOCKED=1, DD_RECOVERED=2 };
 DD_STATE drawdownState = DD_NORMAL;
 string   peakVariableName = "";
+string   accountSafetyKey = "";
+double   accountSafetyPersisted = -1.0;
 string   stateVariablePrefix = "";
 string   stateReadPrefix = "";
 double   runtimeStateGeneration = 0.0;
@@ -58,6 +62,7 @@ bool     runtimeStateLoaded = false;
 bool     runtimeStateEvidence = false;
 bool     drawdownLatched = false;
 datetime externalActivitySince = 0;
+datetime activityLastScanTime = 0;
 datetime controlStartTime = 0;
 bool     externalActivityDetected = false;
 bool     peakPersistenceHealthy = true;
@@ -93,6 +98,66 @@ string BuildPeakVariableName()
                                   MQLInfoInteger(MQL_TESTER) ? "TESTER" : "TERMINAL");
    // DEMO drawdown is account-wide, not chart-, symbol- or Magic-specific.
    return "TF107_DEMO_ACCOUNT_PEAK_" + StringFormat("%08X", HashString(identity));
+  }
+
+string BuildAccountSafetyKey()
+  {
+   string identity = StringFormat("%I64d|%s|%s", AccountInfoInteger(ACCOUNT_LOGIN),
+                                  AccountInfoString(ACCOUNT_SERVER),
+                                  MQLInfoInteger(MQL_TESTER) ? "TESTER" : "TERMINAL");
+   return "TF107_DEMO_ACCOUNT_SAFETY_" + StringFormat("%08X", HashString(identity));
+  }
+
+void MarkAccountManualReview(const string reason);
+
+bool LoadAccountSafetyState()
+  {
+   if(MQLInfoInteger(MQL_TESTER) || accountSafetyKey == "") return true;
+   if(!GlobalVariableCheck(accountSafetyKey)) return true;
+   double value = GlobalVariableGet(accountSafetyKey);
+   if(!MathIsValidNumber(value) || (value != 0.0 && value != 1.0))
+     {
+      runtimeStateCorrupt = true;
+      MarkAccountManualReview("account_safety_state_corrupt");
+      Print("ACCOUNT_SAFETY_STATE_CORRUPT | manual review required");
+      return false;
+     }
+   accountSafetyPersisted = value;
+   if(value > 0.5)
+     {
+      drawdownLatched = true;
+      drawdownState = DD_BLOCKED;
+      emergencyLock = true;
+      Print("ACCOUNT_SAFETY_LATCH_RECOVERED | entries blocked");
+     }
+   return true;
+  }
+
+bool PersistAccountSafetyState()
+  {
+   if(MQLInfoInteger(MQL_TESTER) || accountSafetyKey == "") return true;
+   double value = drawdownLatched ? 1.0 : 0.0;
+   if(accountSafetyPersisted == value && GlobalVariableCheck(accountSafetyKey)) return true;
+   bool written = GlobalVariableSet(accountSafetyKey, value);
+   GlobalVariablesFlush();
+   bool verified = written && GlobalVariableCheck(accountSafetyKey) &&
+                   GlobalVariableGet(accountSafetyKey) == value;
+   if(verified) accountSafetyPersisted = value;
+   return verified;
+  }
+
+void MarkAccountManualReview(const string reason)
+  {
+   drawdownLatched = true;
+   drawdownState = DD_BLOCKED;
+   emergencyLock = true;
+   if(accountSafetyKey != "")
+     {
+      GlobalVariableSet(accountSafetyKey, 1.0);
+      GlobalVariablesFlush();
+      accountSafetyPersisted = 1.0;
+     }
+   PrintFormat("ACCOUNT_MANUAL_REVIEW_LATCHED | reason=%s", reason);
   }
 
 //+------------------------------------------------------------------+
@@ -190,6 +255,7 @@ bool VerifyRuntimeStatePublication()
       !StateValueMatches("FILL", pendingReportedFillPrice) ||
       !StateValueMatches("SL", pendingRequestedSL) ||
       !StateValueMatches("ACTIVE", activePositionSnapshot ? 1.0 : 0.0) ||
+      !StateValueMatches("CLOSE", emergencyClosePending ? 1.0 : 0.0) ||
       !StateValueMatches("ACTYPE", (double)activePositionType) ||
       !StateValueMatches("ACVOL", activePositionVolume) ||
       !StateValueMatches("ACENTRY", activePositionEntry) ||
@@ -198,6 +264,7 @@ bool VerifyRuntimeStatePublication()
    if(!LoadTicket("ORDER", value) || value != pendingOrderTicket) return false;
    if(!LoadTicket("DEAL", value) || value != pendingDealTicket) return false;
    if(!LoadTicket("ACTICKET", value) || value != activePositionTicket) return false;
+   if(!LoadTicket("CLOSETICKET", value) || value != emergencyCloseTicket) return false;
    return true;
   }
 
@@ -233,11 +300,11 @@ bool StateTicketIsZero(const string prefix, const string key)
 
 bool HasCommittedRuntimeState(const string prefix, const bool requireGeneration=true)
   {
-   string required[] = {"VERSION", "COMMIT", "PENDING", "EMERGENCY", "DDLATCH", "BASELINE",
+   string required[] = {"VERSION", "COMMIT", "PENDING", "EMERGENCY", "DDLATCH", "BASELINE", "CLOSE",
                         "ACTTIME", "TIME", "TYPE", "VOLUME", "ENTRY", "FILL", "SL",
                         "ACTIVE", "ACTYPE", "ACVOL", "ACENTRY", "ACSL",
                         "ORDER_LO", "ORDER_HI", "DEAL_LO", "DEAL_HI",
-                        "ACTICKET_LO", "ACTICKET_HI"};
+                        "ACTICKET_LO", "ACTICKET_HI", "CLOSETICKET_LO", "CLOSETICKET_HI"};
    for(int i = 0; i < ArraySize(required); i++)
       if(!GlobalVariableCheck(prefix + required[i])) return false;
    if(GlobalVariableGet(prefix + "VERSION") != 1.0 || GlobalVariableGet(prefix + "COMMIT") != 1.0) return false;
@@ -258,7 +325,7 @@ bool HasCommittedRuntimeState(const string prefix, const bool requireGeneration=
       !ValidStateNumber(prefix, "ACVOL") || !ValidStateNumber(prefix, "ACENTRY") ||
       !ValidStateNumber(prefix, "ACSL")) return false;
    string ticketParts[] = {"ORDER_LO", "ORDER_HI", "DEAL_LO", "DEAL_HI",
-                           "ACTICKET_LO", "ACTICKET_HI"};
+                           "ACTICKET_LO", "ACTICKET_HI", "CLOSETICKET_LO", "CLOSETICKET_HI"};
    for(int i = 0; i < ArraySize(ticketParts); i++)
       if(!ValidStateInteger(prefix, ticketParts[i], 0.0, 4294967295.0)) return false;
    bool pending = (GlobalVariableGet(prefix + "PENDING") > 0.5);
@@ -287,6 +354,9 @@ bool HasCommittedRuntimeState(const string prefix, const bool requireGeneration=
            GlobalVariableGet(prefix + "ACENTRY") != 0.0 ||
            GlobalVariableGet(prefix + "ACSL") != 0.0 ||
            !StateTicketIsZero(prefix, "ACTICKET")) return false;
+   bool closePending = (GlobalVariableGet(prefix + "CLOSE") > 0.5);
+   if(closePending && StateTicketIsZero(prefix, "CLOSETICKET")) return false;
+   if(!closePending && !StateTicketIsZero(prefix, "CLOSETICKET")) return false;
    return true;
   }
 
@@ -298,10 +368,10 @@ double CommittedGeneration(const string prefix)
 
 bool HasAnyRuntimeEvidence(const string prefix)
   {
-   string known[] = {"VERSION", "COMMIT", "GEN", "PENDING", "EMERGENCY", "DDLATCH", "BASELINE",
+   string known[] = {"VERSION", "COMMIT", "GEN", "PENDING", "EMERGENCY", "DDLATCH", "BASELINE", "CLOSE",
                      "ACTTIME", "TIME", "TYPE", "VOLUME", "ENTRY", "FILL", "SL", "ACTIVE",
                      "ACTYPE", "ACVOL", "ACENTRY", "ACSL", "ORDER_LO", "ORDER_HI", "DEAL_LO",
-                     "DEAL_HI", "ACTICKET_LO", "ACTICKET_HI"};
+                     "DEAL_HI", "ACTICKET_LO", "ACTICKET_HI", "CLOSETICKET_LO", "CLOSETICKET_HI"};
    for(int i = 0; i < ArraySize(known); i++)
       if(GlobalVariableCheck(prefix + known[i])) return true;
    return false;
@@ -337,6 +407,8 @@ bool BackupRuntimeState()
    ok = SetStateValue("SL", pendingRequestedSL) && ok;
    ok = SetStateValue("ACTIVE", activePositionSnapshot ? 1.0 : 0.0) && ok;
    ok = SaveTicket("ACTICKET", activePositionTicket) && ok;
+   ok = SetStateValue("CLOSE", emergencyClosePending ? 1.0 : 0.0) && ok;
+   ok = SaveTicket("CLOSETICKET", emergencyCloseTicket) && ok;
    ok = SetStateValue("ACTYPE", (double)activePositionType) && ok;
    ok = SetStateValue("ACVOL", activePositionVolume) && ok;
    ok = SetStateValue("ACENTRY", activePositionEntry) && ok;
@@ -357,12 +429,18 @@ bool SaveRuntimeState()
       Print("RUNTIME_STATE_CORRUPT | publication refused; preserve evidence for manual review");
       return false;
      }
+   if(!PersistAccountSafetyState())
+     {
+      runtimeStateCorrupt = true;
+      MarkAccountManualReview("account_safety_persist_failed");
+      return false;
+     }
    stateReadPrefix = "";
    runtimeStateGeneration += 1.0;
    if(!BackupRuntimeState())
      {
       runtimeStateCorrupt = true;
-      emergencyLock = true;
+      MarkAccountManualReview("backup_write_failed");
       SetStateValue("COMMIT", 0.0);
       GlobalVariablesFlush();
       Print("RUNTIME_BACKUP_WRITE_FAILED | emergency lock enabled; publication refused");
@@ -390,6 +468,8 @@ bool SaveRuntimeState()
    ok = SetStateValue("SL", pendingRequestedSL) && ok;
    ok = SetStateValue("ACTIVE", activePositionSnapshot ? 1.0 : 0.0) && ok;
    ok = SaveTicket("ACTICKET", activePositionTicket) && ok;
+   ok = SetStateValue("CLOSE", emergencyClosePending ? 1.0 : 0.0) && ok;
+   ok = SaveTicket("CLOSETICKET", emergencyCloseTicket) && ok;
    ok = SetStateValue("ACTYPE", (double)activePositionType) && ok;
    ok = SetStateValue("ACVOL", activePositionVolume) && ok;
    ok = SetStateValue("ACENTRY", activePositionEntry) && ok;
@@ -398,7 +478,7 @@ bool SaveRuntimeState()
    if(!ok || !SetStateValue("COMMIT", 1.0))
      {
       runtimeStateCorrupt = true;
-      emergencyLock = true;
+      MarkAccountManualReview("primary_write_failed");
       SetStateValue("COMMIT", 0.0);
       GlobalVariablesFlush();
       Print("RUNTIME_STATE_WRITE_FAILED | state left uncommitted; emergency lock enabled");
@@ -408,7 +488,7 @@ bool SaveRuntimeState()
    if(!VerifyRuntimeStatePublication())
      {
       runtimeStateCorrupt = true;
-      emergencyLock = true;
+      MarkAccountManualReview("primary_verify_failed");
       SetStateValue("COMMIT", 0.0);
       GlobalVariablesFlush();
       Print("RUNTIME_STATE_VERIFY_FAILED | commit not verified; emergency lock enabled");
@@ -429,34 +509,41 @@ void LoadRuntimeState()
    runtimeStateEvidence = (HasAnyRuntimeEvidence(stateVariablePrefix) ||
                            HasAnyRuntimeEvidence(backupA) || HasAnyRuntimeEvidence(backupB) ||
                            HasAnyRuntimeEvidence(legacyBackup));
-   bool primaryValid = HasCommittedRuntimeState(stateVariablePrefix, false);
-   if(!primaryValid)
+   bool candidateFound = false;
+   string selectedPrefix = "";
+   double selectedGeneration = -1.0;
+   if(HasCommittedRuntimeState(stateVariablePrefix, false))
      {
-      string backupPrefix = "";
-      bool backupAValid = HasCommittedRuntimeState(backupA, false);
-      bool backupBValid = HasCommittedRuntimeState(backupB, false);
-      if(backupAValid && backupBValid)
-         backupPrefix = (CommittedGeneration(backupA) >= CommittedGeneration(backupB) ? backupA : backupB);
-      else if(backupAValid) backupPrefix = backupA;
-      else if(backupBValid) backupPrefix = backupB;
-      else
+      candidateFound = true;
+      selectedGeneration = CommittedGeneration(stateVariablePrefix);
+     }
+   string candidates[3] = {backupA, backupB, legacyBackup};
+   for(int i = 0; i < ArraySize(candidates); i++)
+     {
+      if(!HasCommittedRuntimeState(candidates[i], false)) continue;
+      double generation = CommittedGeneration(candidates[i]);
+      if(!candidateFound || generation > selectedGeneration)
         {
-         // Compatibility with the single-backup format from the earlier patch.
-         if(HasCommittedRuntimeState(legacyBackup, false)) backupPrefix = legacyBackup;
+         candidateFound = true;
+         selectedPrefix = candidates[i];
+         selectedGeneration = generation;
         }
-      if(backupPrefix != "")
+     }
+   if(!candidateFound)
+     {
+      runtimeStateCorrupt = runtimeStateEvidence;
+      emergencyLock = runtimeStateEvidence;
+      if(runtimeStateEvidence)
         {
-         stateReadPrefix = backupPrefix;
-         Print("RUNTIME_STATE_RECOVERED_FROM_BACKUP | primary state unavailable");
+         MarkAccountManualReview("no_complete_runtime_candidate");
+         Print("RUNTIME_STATE_CORRUPT | no complete candidate available; manual review required");
         }
-      else
-        {
-         runtimeStateCorrupt = runtimeStateEvidence;
-         emergencyLock = runtimeStateEvidence;
-         if(runtimeStateEvidence)
-            Print("RUNTIME_STATE_CORRUPT | no complete candidate available; manual review required");
-         return;
-        }
+      return;
+     }
+   if(selectedPrefix != "")
+     {
+      stateReadPrefix = selectedPrefix;
+      Print("RUNTIME_STATE_RECOVERED_FROM_BACKUP | newest complete generation selected");
      }
    bool hasVersion = GlobalVariableCheck(StateKey("VERSION"));
    bool hasCommit = GlobalVariableCheck(StateKey("COMMIT"));
@@ -526,6 +613,14 @@ void LoadRuntimeState()
    activePositionVolume = GlobalVariableGet(StateKey("ACVOL"));
    activePositionEntry = GlobalVariableGet(StateKey("ACENTRY"));
    activePositionSL = GlobalVariableGet(StateKey("ACSL"));
+   emergencyClosePending = (GlobalVariableGet(StateKey("CLOSE")) > 0.5);
+   if(!LoadTicket("CLOSETICKET", emergencyCloseTicket))
+     {
+      runtimeStateCorrupt = true;
+      MarkAccountManualReview("close_intent_ticket_missing");
+      Print("RUNTIME_STATE_CORRUPT | close intent ticket fields missing; emergency lock enabled");
+      return;
+     }
    runtimeStateGeneration = GlobalVariableCheck(StateKey("GEN")) ? GlobalVariableGet(StateKey("GEN")) : 0.0;
    runtimeStateLoaded = true;
    PrintFormat("RUNTIME_STATE_RECOVERED | pending=%s | emergency_lock=%s | order=%I64u | deal=%I64u",
@@ -603,6 +698,57 @@ bool SetEmergencyLock(const bool locked)
    return true;
   }
 
+bool ClearEmergencyCloseIntent()
+  {
+   emergencyClosePending = false;
+   emergencyCloseTicket = 0;
+   if(!SaveRuntimeState())
+     {
+      emergencyLock = true;
+      Print("EMERGENCY_CLOSE_INTENT_CLEAR_FAILED | manual review required");
+      return false;
+     }
+   return true;
+  }
+
+bool BeginEmergencyClose(const ulong ticket, const string reason, const bool lockAccount=true)
+  {
+   if(!PositionSelectByTicket(ticket)) return true;
+   if(emergencyClosePending)
+     {
+      if(emergencyCloseTicket != ticket)
+        {
+         emergencyLock = true;
+         PrintFormat("EMERGENCY_CLOSE_INTENT_CONFLICT | ticket=%I64u | pending=%I64u", ticket, emergencyCloseTicket);
+        }
+      else
+         PrintFormat("EMERGENCY_CLOSE_RECONCILIATION_PENDING | ticket=%I64u | no resend | reason=%s", ticket, reason);
+      return false;
+     }
+   emergencyClosePending = true;
+   emergencyCloseTicket = ticket;
+   if(lockAccount) emergencyLock = true;
+   if(!SaveRuntimeState())
+     {
+      PrintFormat("EMERGENCY_CLOSE_INTENT_PERSIST_FAILED | ticket=%I64u | reason=%s", ticket, reason);
+      return false;
+     }
+   bool local = trade.PositionClose(ticket);
+   LogTradeResult("EMERGENCY_CLOSE_REQUEST", local);
+   if(!local || !IsAcceptedRetcode(trade.ResultRetcode()))
+     {
+      PrintFormat("EMERGENCY_CLOSE_UNCERTAIN_OR_REJECTED | ticket=%I64u | no resend", ticket);
+      return false;
+     }
+   if(!PositionSelectByTicket(ticket))
+     {
+      PrintFormat("EMERGENCY_CLOSE_CONFIRMED | ticket=%I64u", ticket);
+      return ClearEmergencyCloseIntent();
+     }
+   PrintFormat("EMERGENCY_CLOSE_STILL_VISIBLE | ticket=%I64u | no resend; manual review required", ticket);
+   return false;
+  }
+
 bool ExistingStopValid(const ENUM_POSITION_TYPE type, const double sl,
                        const double bid, const double ask)
   {
@@ -664,15 +810,7 @@ bool ValidateRecoveredPosition(const ulong ticket)
    if(sl <= 0.0)
      {
       PrintFormat("RECOVERED_UNPROTECTED_POSITION_CLOSE | ticket=%I64u", ticket);
-      bool closeLocal = trade.PositionClose(ticket);
-      LogTradeResult("RECOVERED_UNPROTECTED_CLOSE_RESULT", closeLocal);
-      if(!PositionSelectByTicket(ticket))
-        {
-         PrintFormat("RECOVERED_UNPROTECTED_CLOSE_CONFIRMED | ticket=%I64u", ticket);
-         ClearActivePositionSnapshot();
-        }
-      else
-         PrintFormat("CRITICAL_RECOVERED_POSITION_STILL_OPEN | ticket=%I64u", ticket);
+      BeginEmergencyClose(ticket, "recovered_position_without_sl");
      }
    SetEmergencyLock(true);
    return false;
@@ -931,6 +1069,8 @@ bool ValidateConfirmedPosition(const ulong ticket)
    double actualVolume = PositionGetDouble(POSITION_VOLUME);
    double actualPrice = PositionGetDouble(POSITION_PRICE_OPEN);
    double actualSL = PositionGetDouble(POSITION_SL);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
    double step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
    double tick = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
    bool sideOK = (actualType == expectedType);
@@ -941,7 +1081,10 @@ bool ValidateConfirmedPosition(const ulong ticket)
    double maxPriceDeviation = (pendingReportedFillPrice > 0.0 ? tick * 2.0 : 20.0 * _Point + (double)SymbolInfoInteger(_Symbol, SYMBOL_SPREAD) * _Point);
    bool priceOK = (actualPrice > 0.0 && MathIsValidNumber(actualPrice) && referencePrice > 0.0 &&
                    MathAbs(actualPrice - referencePrice) <= maxPriceDeviation);
-   bool stopOK = (tick > 0.0 && actualSL > 0.0 && MathAbs(actualSL - pendingRequestedSL) <= tick * 0.5);
+   bool liveStopValid = ExistingStopValid(actualType, actualSL, bid, ask);
+   bool stopOK = liveStopValid &&
+                 (MathAbs(actualSL - pendingRequestedSL) <= tick * 0.5 ||
+                  IsMoreProtectiveSL(actualType, actualSL, pendingRequestedSL));
 
    PrintFormat("ENTRY_CONFIRM_CHECK | ticket=%I64u | side_ok=%s | volume_ok=%s | price_ok=%s | sl_ok=%s | actual_volume=%.8f | requested_volume=%.8f | open=%.*f | requested_entry=%.*f | SL=%.*f | requested_SL=%.*f",
                ticket, sideOK ? "true" : "false", volumeOK ? "true" : "false",
@@ -950,17 +1093,9 @@ bool ValidateConfirmedPosition(const ulong ticket)
                _Digits, pendingRequestedEntry, _Digits, actualSL, _Digits, pendingRequestedSL);
 
    if(!sideOK || !volumeOK || !priceOK)
-     {
+      {
       PrintFormat("ENTRY_CONFIRMATION_FATAL_MISMATCH | ticket=%I64u | attempting emergency close", ticket);
-      bool mismatchCloseLocal = trade.PositionClose(ticket);
-      LogTradeResult("ENTRY_MISMATCH_CLOSE_RESULT", mismatchCloseLocal);
-      if(!PositionSelectByTicket(ticket))
-        {
-         PrintFormat("ENTRY_MISMATCH_CLOSE_CONFIRMED | ticket=%I64u", ticket);
-         ClearActivePositionSnapshot();
-        }
-      else
-         PrintFormat("ENTRY_MISMATCH_POSITION_STILL_OPEN | ticket=%I64u", ticket);
+      BeginEmergencyClose(ticket, "entry_confirmation_mismatch");
       SetEmergencyLock(true);
       return false;
      }
@@ -985,15 +1120,9 @@ bool ValidateConfirmedPosition(const ulong ticket)
    if(!stopOK)
      {
       PrintFormat("UNPROTECTED_POSITION_EMERGENCY_CLOSE | ticket=%I64u", ticket);
-      bool closeLocal = trade.PositionClose(ticket);
-      LogTradeResult("UNPROTECTED_POSITION_CLOSE_RESULT", closeLocal);
-      if(!PositionSelectByTicket(ticket))
-        {
-         PrintFormat("UNPROTECTED_POSITION_CLOSE_CONFIRMED | ticket=%I64u", ticket);
-         ClearActivePositionSnapshot();
-        }
-      else
-         PrintFormat("CRITICAL_POSITION_STILL_OPEN_WITHOUT_CONFIRMED_SL | ticket=%I64u | emergency lock enabled", ticket);
+      BeginEmergencyClose(ticket, "unprotected_position");
+      if(!PositionSelectByTicket(ticket)) ClearActivePositionSnapshot();
+      else PrintFormat("CRITICAL_POSITION_STILL_OPEN_WITHOUT_CONFIRMED_SL | ticket=%I64u | emergency lock enabled", ticket);
       SetEmergencyLock(true);
       return false;
      }
@@ -1019,6 +1148,15 @@ void ManageEmergencyPosition()
   {
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+
+   if(emergencyClosePending)
+     {
+      if(!PositionSelectByTicket(emergencyCloseTicket))
+         ClearEmergencyCloseIntent();
+      else
+         PrintFormat("EMERGENCY_CLOSE_RECONCILIATION_WAIT | ticket=%I64u | no resend", emergencyCloseTicket);
+      return;
+     }
 
    for(int i = PositionsTotal() - 1; i >= 0; i--)
      {
@@ -1077,15 +1215,29 @@ void ManageEmergencyPosition()
 
       if(currentSLValid) continue;
 
-      PrintFormat("EMERGENCY_POSITION_CLOSE_RETRY | ticket=%I64u | sl=%.*f", ticket, _Digits, currentSL);
-      bool closeLocal = trade.PositionClose(ticket);
-      LogTradeResult("EMERGENCY_POSITION_CLOSE_RETRY_RESULT", closeLocal);
-      if(!PositionSelectByTicket(ticket))
-        {
-         PrintFormat("EMERGENCY_POSITION_CLOSE_RETRY_CONFIRMED | ticket=%I64u", ticket);
-         if(activePositionTicket == ticket) ClearActivePositionSnapshot();
-        }
+      PrintFormat("EMERGENCY_POSITION_CLOSE_REQUEST | ticket=%I64u | sl=%.*f", ticket, _Digits, currentSL);
+      BeginEmergencyClose(ticket, "emergency_position_without_valid_sl");
      }
+  }
+
+bool EnsurePendingPositionProtection(const ulong ticket)
+  {
+   if(!PositionSelectByTicket(ticket)) return false;
+   ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+   ENUM_ORDER_TYPE orderType = (type == POSITION_TYPE_BUY ? ORDER_TYPE_BUY : ORDER_TYPE_SELL);
+   double liveSL = PositionGetDouble(POSITION_SL);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   if(ExistingStopValid(type, liveSL, bid, ask)) return true;
+   if(ValidateStop(orderType, pendingRequestedSL, bid, ask))
+     {
+      bool modified = trade.PositionModify(ticket, pendingRequestedSL, PositionGetDouble(POSITION_TP));
+      LogTradeResult("PARTIAL_POSITION_SL_RESTORE", modified);
+      if(modified && IsAcceptedRetcode(trade.ResultRetcode()) && PositionSelectByTicket(ticket) &&
+         ExistingStopValid(type, PositionGetDouble(POSITION_SL), bid, ask)) return true;
+     }
+   BeginEmergencyClose(ticket, "partial_position_without_confirmed_sl");
+   return false;
   }
 
 void ReconcilePendingEntry()
@@ -1103,6 +1255,7 @@ void ReconcilePendingEntry()
      }
    if(count == 1 && activeOrderFound)
      {
+      if(!EnsurePendingPositionProtection(ticket)) return;
       if(pendingEntryTime > 0 && (TimeCurrent() - pendingEntryTime) >= 30)
          SetEmergencyLock(true);
       if(!pendingLogIssued) Print("PENDING_ENTRY_POSITION_WITH_ACTIVE_ORDER | waiting for complete execution; no resend");
@@ -1481,9 +1634,10 @@ bool OpenPosition(const ENUM_ORDER_TYPE orderType, const double atr)
 
 bool AcquireInstanceLease()
   {
-   string identity = StringFormat("%I64d|%s|%s|%I64u", AccountInfoInteger(ACCOUNT_LOGIN),
-                                  AccountInfoString(ACCOUNT_SERVER), _Symbol, InpMagic);
-   instanceLeaseKey = "TF107_DEMO_LEASE_" + StringFormat("%08X", HashString(identity));
+   string identity = StringFormat("%I64d|%s|%s", AccountInfoInteger(ACCOUNT_LOGIN),
+                                  AccountInfoString(ACCOUNT_SERVER),
+                                  MQLInfoInteger(MQL_TESTER) ? "TESTER" : "TERMINAL");
+   instanceLeaseKey = "TF107_DEMO_ACCOUNT_LEASE_" + StringFormat("%08X", HashString(identity));
    instanceToken = (double)GetTickCount();
    if(instanceToken <= 0.0) instanceToken = 1.0;
    if(!GlobalVariableCheck(instanceLeaseKey))
@@ -1505,6 +1659,10 @@ void ReleaseInstanceLease()
 bool DetectExternalActivity()
   {
    datetime now = TimeCurrent();
+   const int scanIntervalSeconds = 5;
+   const int historyOverlapSeconds = 3600;
+   if(activityLastScanTime > 0 && now < activityLastScanTime + scanIntervalSeconds)
+      return !externalActivityDetected;
    if(controlStartTime <= 0 || now < controlStartTime)
      {
       externalActivityDetected = true;
@@ -1513,10 +1671,11 @@ bool DetectExternalActivity()
       if(!SaveRuntimeState()) Print("EXTERNAL_ACTIVITY_PERSIST_FAILED | emergency lock remains active");
       return false;
      }
-   // Scan from the persisted control baseline. Deals before that point are
-   // pre-existing account history, not activity from this controlled session.
-   externalActivitySince = controlStartTime;
-   if(!HistorySelect(controlStartTime, now))
+   datetime previousCursor = externalActivitySince;
+   datetime scanFrom = controlStartTime;
+   if(previousCursor > historyOverlapSeconds)
+      scanFrom = MathMax(controlStartTime, previousCursor - historyOverlapSeconds);
+   if(!HistorySelect(scanFrom, now))
      {
       externalActivityDetected = true;
       emergencyLock = true;
@@ -1559,11 +1718,11 @@ bool DetectExternalActivity()
      }
    else
      {
-      // Keep the cursor at the persisted control baseline. The next call
-      // scans the complete controlled history again; repeated reads are intentional.
-      externalActivitySince = controlStartTime;
+      externalActivitySince = MathMax(controlStartTime, now - historyOverlapSeconds);
      }
-   if(!SaveRuntimeState())
+   activityLastScanTime = now;
+   bool cursorChanged = (externalActivitySince != previousCursor);
+   if((!clean || cursorChanged) && !SaveRuntimeState())
      {
       emergencyLock = true;
       Print("EXTERNAL_ACTIVITY_PERSIST_FAILED | entries blocked; manual review required");
@@ -1603,11 +1762,14 @@ int OnInit()
 
    if((ENUM_ACCOUNT_MARGIN_MODE)AccountInfoInteger(ACCOUNT_MARGIN_MODE) != ACCOUNT_MARGIN_MODE_RETAIL_HEDGING)
      { Print("INIT_FAILED_ACCOUNT_NOT_HEDGING"); return INIT_FAILED; }
+   accountSafetyKey = BuildAccountSafetyKey();
+   if(!LoadAccountSafetyState()) Print("INIT_ACCOUNT_SAFETY_LOAD_FAILED | entries blocked");
    if(!AcquireInstanceLease()) return INIT_FAILED;
 
    string stateIdentity = StringFormat("%I64d|%s|%s|%d|%I64u", AccountInfoInteger(ACCOUNT_LOGIN), AccountInfoString(ACCOUNT_SERVER), _Symbol, (int)_Period, InpMagic);
    stateVariablePrefix = "TF107_DEMO_STATE_" + StringFormat("%08X_", HashString(stateIdentity));
    LoadRuntimeState();
+   LoadAccountSafetyState();
    if(!LoadPeakEquity())
       Print("INIT_PEAK_PERSISTENCE_FAILED | emergency lock active");
    if(!runtimeStateLoaded && !runtimeStateEvidence) controlStartTime = TimeCurrent();
@@ -1693,7 +1855,16 @@ void OnTick()
    if(pendingEntryConfirmation)
      {
       ReconcilePendingEntry();
-      if(pendingEntryConfirmation) return;
+      if(pendingEntryConfirmation)
+        {
+         if(emergencyClosePending) ManageEmergencyPosition();
+         return;
+        }
+     }
+   if(emergencyClosePending)
+     {
+      ManageEmergencyPosition();
+      if(emergencyClosePending) return;
      }
    if(emergencyLock || !activityClean)
      {
@@ -1766,12 +1937,11 @@ void OnTick()
          (type == POSITION_TYPE_SELL && buySignal))
         {
          PrintFormat("CLOSE_REQUEST_SENT | ticket=%I64u | reason=opposite_signal", ticket);
-         bool closeLocal = trade.PositionClose(ticket);
-         LogTradeResult("POSITION_CLOSE_RESULT", closeLocal);
+         bool closeAccepted = BeginEmergencyClose(ticket, "opposite_signal", false);
 
-         if(!closeLocal || !IsAcceptedRetcode(trade.ResultRetcode()))
+         if(!closeAccepted)
            {
-            Print("POSITION_CLOSE_REJECTED | opposite entry prohibited");
+            Print("POSITION_CLOSE_UNCERTAIN_OR_REJECTED | opposite entry prohibited; no resend");
             return;
            }
 
