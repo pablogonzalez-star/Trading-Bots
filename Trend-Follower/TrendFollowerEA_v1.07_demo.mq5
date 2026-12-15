@@ -685,8 +685,9 @@ bool LoadPeakEquity()
 
    peakVariableName = BuildPeakVariableName();
    bool peakExists = GlobalVariableCheck(peakVariableName);
-   bool runtimeEvidence = (GlobalVariableCheck(StateKey("VERSION")) ||
-                           GlobalVariableCheck(StateKey("COMMIT")));
+   // LoadRuntimeState() has already inspected primary and backup candidates.
+   // Any recovered state or persistent evidence forbids a new peak baseline.
+   bool runtimeEvidence = runtimeStateEvidence || runtimeStateLoaded || runtimeStateCorrupt;
    if(!peakExists && runtimeEvidence)
      {
       peakPersistenceHealthy = false;
