@@ -56,6 +56,7 @@ bool     activePositionSnapshot = false;
 bool     runtimeStateCorrupt = false;
 bool     drawdownLatched = false;
 datetime externalActivitySince = 0;
+datetime controlStartTime = 0;
 bool     externalActivityDetected = false;
 bool     peakPersistenceHealthy = true;
 string   instanceLeaseKey = "";
@@ -178,6 +179,7 @@ bool VerifyRuntimeStatePublication()
       !StateValueMatches("PENDING", pendingEntryConfirmation ? 1.0 : 0.0) ||
       !StateValueMatches("EMERGENCY", emergencyLock ? 1.0 : 0.0) ||
       !StateValueMatches("DDLATCH", drawdownLatched ? 1.0 : 0.0) ||
+      !StateValueMatches("BASELINE", (double)controlStartTime) ||
       !StateValueMatches("ACTTIME", (double)externalActivitySince) ||
       !StateValueMatches("TIME", (double)pendingEntryTime) ||
       !StateValueMatches("TYPE", (double)pendingOrderType) ||
@@ -221,9 +223,15 @@ bool ValidStateInteger(const string prefix, const string suffix, const double mi
           MathAbs(value - MathRound(value)) <= 1e-9;
   }
 
+bool StateTicketIsZero(const string prefix, const string key)
+  {
+   return GlobalVariableGet(prefix + key + "_LO") == 0.0 &&
+          GlobalVariableGet(prefix + key + "_HI") == 0.0;
+  }
+
 bool HasCommittedRuntimeState(const string prefix, const bool requireGeneration=true)
   {
-   string required[] = {"VERSION", "COMMIT", "PENDING", "EMERGENCY", "DDLATCH",
+   string required[] = {"VERSION", "COMMIT", "PENDING", "EMERGENCY", "DDLATCH", "BASELINE",
                         "ACTTIME", "TIME", "TYPE", "VOLUME", "ENTRY", "FILL", "SL",
                         "ACTIVE", "ACTYPE", "ACVOL", "ACENTRY", "ACSL",
                         "ORDER_LO", "ORDER_HI", "DEAL_LO", "DEAL_HI",
@@ -233,11 +241,13 @@ bool HasCommittedRuntimeState(const string prefix, const bool requireGeneration=
    if(GlobalVariableGet(prefix + "VERSION") != 1.0 || GlobalVariableGet(prefix + "COMMIT") != 1.0) return false;
    if(requireGeneration && !ValidStateNumber(prefix, "GEN")) return false;
    if(GlobalVariableCheck(prefix + "GEN") && !ValidStateNumber(prefix, "GEN")) return false;
+   if(GlobalVariableCheck(prefix + "GEN") && !ValidStateInteger(prefix, "GEN", 0.0, 9007199254740991.0)) return false;
    if(!ValidStateInteger(prefix, "PENDING", 0.0, 1.0) ||
       !ValidStateInteger(prefix, "EMERGENCY", 0.0, 1.0) ||
       !ValidStateInteger(prefix, "DDLATCH", 0.0, 1.0) ||
       !ValidStateInteger(prefix, "ACTIVE", 0.0, 1.0)) return false;
-   if(!ValidStateInteger(prefix, "ACTTIME", 0.0, 4102444800.0) ||
+   if(!ValidStateInteger(prefix, "BASELINE", 1.0, 4102444800.0) ||
+      !ValidStateInteger(prefix, "ACTTIME", 0.0, 4102444800.0) ||
       !ValidStateInteger(prefix, "TIME", 0.0, 4102444800.0)) return false;
    if(!ValidStateInteger(prefix, "TYPE", 0.0, 1.0) ||
       !ValidStateNumber(prefix, "VOLUME") || !ValidStateNumber(prefix, "ENTRY") ||
@@ -249,6 +259,32 @@ bool HasCommittedRuntimeState(const string prefix, const bool requireGeneration=
                            "ACTICKET_LO", "ACTICKET_HI"};
    for(int i = 0; i < ArraySize(ticketParts); i++)
       if(!ValidStateInteger(prefix, ticketParts[i], 0.0, 4294967295.0)) return false;
+   bool pending = (GlobalVariableGet(prefix + "PENDING") > 0.5);
+   if(pending)
+     {
+      if(GlobalVariableGet(prefix + "TIME") < GlobalVariableGet(prefix + "BASELINE") ||
+         GlobalVariableGet(prefix + "VOLUME") <= 0.0 ||
+         GlobalVariableGet(prefix + "ENTRY") <= 0.0 ||
+         GlobalVariableGet(prefix + "SL") <= 0.0) return false;
+     }
+   else if(GlobalVariableGet(prefix + "TIME") != 0.0 ||
+           GlobalVariableGet(prefix + "VOLUME") != 0.0 ||
+           GlobalVariableGet(prefix + "ENTRY") != 0.0 ||
+           GlobalVariableGet(prefix + "FILL") != 0.0 ||
+           GlobalVariableGet(prefix + "SL") != 0.0 ||
+           !StateTicketIsZero(prefix, "ORDER") || !StateTicketIsZero(prefix, "DEAL")) return false;
+   bool active = (GlobalVariableGet(prefix + "ACTIVE") > 0.5);
+   if(active)
+     {
+      if(StateTicketIsZero(prefix, "ACTICKET") ||
+         GlobalVariableGet(prefix + "ACVOL") <= 0.0 ||
+         GlobalVariableGet(prefix + "ACENTRY") <= 0.0 ||
+         GlobalVariableGet(prefix + "ACSL") <= 0.0) return false;
+     }
+   else if(GlobalVariableGet(prefix + "ACVOL") != 0.0 ||
+           GlobalVariableGet(prefix + "ACENTRY") != 0.0 ||
+           GlobalVariableGet(prefix + "ACSL") != 0.0 ||
+           !StateTicketIsZero(prefix, "ACTICKET")) return false;
    return true;
   }
 
@@ -276,6 +312,7 @@ bool BackupRuntimeState()
    ok = SetStateValue("PENDING", pendingEntryConfirmation ? 1.0 : 0.0) && ok;
    ok = SetStateValue("EMERGENCY", emergencyLock ? 1.0 : 0.0) && ok;
    ok = SetStateValue("DDLATCH", drawdownLatched ? 1.0 : 0.0) && ok;
+   ok = SetStateValue("BASELINE", (double)controlStartTime) && ok;
    ok = SetStateValue("ACTTIME", (double)externalActivitySince) && ok;
    ok = SetStateValue("TIME", (double)pendingEntryTime) && ok;
    ok = SaveTicket("ORDER", pendingOrderTicket) && ok;
@@ -328,6 +365,7 @@ bool SaveRuntimeState()
    ok = SetStateValue("PENDING", pendingEntryConfirmation ? 1.0 : 0.0) && ok;
    ok = SetStateValue("EMERGENCY", emergencyLock ? 1.0 : 0.0) && ok;
    ok = SetStateValue("DDLATCH", drawdownLatched ? 1.0 : 0.0) && ok;
+   ok = SetStateValue("BASELINE", (double)controlStartTime) && ok;
    ok = SetStateValue("ACTTIME", (double)externalActivitySince) && ok;
    ok = SetStateValue("TIME", (double)pendingEntryTime) && ok;
    ok = SaveTicket("ORDER", pendingOrderTicket) && ok;
@@ -438,6 +476,7 @@ void LoadRuntimeState()
    pendingEntryConfirmation = (GlobalVariableGet(StateKey("PENDING")) > 0.5);
    emergencyLock = emergencyLock || (GlobalVariableCheck(StateKey("EMERGENCY")) && GlobalVariableGet(StateKey("EMERGENCY")) > 0.5);
    drawdownLatched = (GlobalVariableGet(StateKey("DDLATCH")) > 0.5);
+   controlStartTime = (datetime)GlobalVariableGet(StateKey("BASELINE"));
    externalActivitySince = (datetime)GlobalVariableGet(StateKey("ACTTIME"));
    pendingEntryTime = (datetime)GlobalVariableGet(StateKey("TIME"));
    if(!LoadTicket("ORDER", pendingOrderTicket) || !LoadTicket("DEAL", pendingDealTicket))
@@ -1441,10 +1480,18 @@ void ReleaseInstanceLease()
 bool DetectExternalActivity()
   {
    datetime now = TimeCurrent();
-   // No broker-side publication delay is assumed. Re-scan the full available
-   // account history instead of advancing a lossy time watermark.
-   externalActivitySince = 0;
-   if(!HistorySelect(externalActivitySince, now))
+   if(controlStartTime <= 0 || now < controlStartTime)
+     {
+      externalActivityDetected = true;
+      emergencyLock = true;
+      Print("EXTERNAL_ACTIVITY_BASELINE_UNKNOWN | entries blocked; manual review required");
+      if(!SaveRuntimeState()) Print("EXTERNAL_ACTIVITY_PERSIST_FAILED | emergency lock remains active");
+      return false;
+     }
+   // Scan from the persisted control baseline. Deals before that point are
+   // pre-existing account history, not activity from this controlled session.
+   externalActivitySince = controlStartTime;
+   if(!HistorySelect(controlStartTime, now))
      {
       externalActivityDetected = true;
       emergencyLock = true;
@@ -1469,7 +1516,9 @@ bool DetectExternalActivity()
         }
       long dealType = HistoryDealGetInteger(deal, DEAL_TYPE);
       long magic = HistoryDealGetInteger(deal, DEAL_MAGIC);
+      datetime dealTime = (datetime)HistoryDealGetInteger(deal, DEAL_TIME);
       string symbol = HistoryDealGetString(deal, DEAL_SYMBOL);
+      if(dealTime < controlStartTime) continue;
       if(dealType == DEAL_TYPE_BALANCE || dealType == DEAL_TYPE_CREDIT ||
          (ulong)magic != InpMagic)
         {
@@ -1485,9 +1534,9 @@ bool DetectExternalActivity()
      }
    else
      {
-      // Keep the cursor at the conservative lower bound. The next call scans
-      // the complete available history again; repeated reads are intentional.
-      externalActivitySince = 0;
+      // Keep the cursor at the persisted control baseline. The next call
+      // scans the complete controlled history again; repeated reads are intentional.
+      externalActivitySince = controlStartTime;
      }
    if(!SaveRuntimeState())
      {
@@ -1537,7 +1586,13 @@ int OnInit()
    LoadRuntimeState();
    if(!LoadPeakEquity())
       Print("INIT_PEAK_PERSISTENCE_FAILED | emergency lock active");
-   if(externalActivitySince <= 0) externalActivitySince = TimeCurrent();
+   if(!hadRuntimeState) controlStartTime = TimeCurrent();
+   if(controlStartTime <= 0)
+     {
+      runtimeStateCorrupt = true;
+      emergencyLock = true;
+      Print("INIT_CONTROL_BASELINE_INVALID | entries blocked; manual review required");
+     }
    if(!DetectExternalActivity())
       Print("INIT_EXTERNAL_ACTIVITY_CHECK_FAILED | emergency lock active");
    lastBarTime = iTime(_Symbol, _Period, 0);
