@@ -27,6 +27,9 @@ input double InpMaxDrawdownPct = 15.0;
 input int    InpMaxSpread      = 30;
 input ulong  InpMagic          = 20260101;
 
+input group "Control DEMO"
+input bool   InpManualLeaseReset = false;
+
 //--- Runtime state
 CTrade   trade;
 int      hEma = INVALID_HANDLE;
@@ -160,20 +163,35 @@ bool LoadTicket(const string key, ulong &value)
    return true;
   }
 
+bool StateValueMatches(const string suffix, const double expected)
+  {
+   if(!GlobalVariableCheck(StateKey(suffix))) return false;
+   double actual = GlobalVariableGet(StateKey(suffix));
+   return MathAbs(actual - expected) <= 1e-9;
+  }
+
 bool VerifyRuntimeStatePublication()
   {
-   if(!GlobalVariableCheck(StateKey("VERSION")) ||
-      !GlobalVariableCheck(StateKey("COMMIT")) ||
-      GlobalVariableGet(StateKey("VERSION")) != 1.0 ||
-      GlobalVariableGet(StateKey("COMMIT")) != 1.0) return false;
-   string fields[] = {"PENDING","EMERGENCY","DDLATCH","ACTTIME","TIME",
-                      "TYPE","VOLUME","ENTRY","FILL","SL","ACTIVE",
-                      "ACTYPE","ACVOL","ACENTRY","ACSL"};
-   for(int i=0; i<ArraySize(fields); i++)
-      if(!GlobalVariableCheck(StateKey(fields[i]))) return false;
-   ulong ignored = 0;
-   if(!LoadTicket("ORDER", ignored) || !LoadTicket("DEAL", ignored) ||
-      !LoadTicket("ACTICKET", ignored)) return false;
+   if(!StateValueMatches("VERSION", 1.0) || !StateValueMatches("COMMIT", 1.0) ||
+      !StateValueMatches("PENDING", pendingEntryConfirmation ? 1.0 : 0.0) ||
+      !StateValueMatches("EMERGENCY", emergencyLock ? 1.0 : 0.0) ||
+      !StateValueMatches("DDLATCH", drawdownLatched ? 1.0 : 0.0) ||
+      !StateValueMatches("ACTTIME", (double)externalActivitySince) ||
+      !StateValueMatches("TIME", (double)pendingEntryTime) ||
+      !StateValueMatches("TYPE", (double)pendingOrderType) ||
+      !StateValueMatches("VOLUME", pendingRequestedVolume) ||
+      !StateValueMatches("ENTRY", pendingRequestedEntry) ||
+      !StateValueMatches("FILL", pendingReportedFillPrice) ||
+      !StateValueMatches("SL", pendingRequestedSL) ||
+      !StateValueMatches("ACTIVE", activePositionSnapshot ? 1.0 : 0.0) ||
+      !StateValueMatches("ACTYPE", (double)activePositionType) ||
+      !StateValueMatches("ACVOL", activePositionVolume) ||
+      !StateValueMatches("ACENTRY", activePositionEntry) ||
+      !StateValueMatches("ACSL", activePositionSL)) return false;
+   ulong value = 0;
+   if(!LoadTicket("ORDER", value) || value != pendingOrderTicket) return false;
+   if(!LoadTicket("DEAL", value) || value != pendingDealTicket) return false;
+   if(!LoadTicket("ACTICKET", value) || value != activePositionTicket) return false;
    return true;
   }
 
@@ -470,7 +488,11 @@ void UpdateDrawdownState()
       drawdownLatched = true;
       drawdownState = DD_BLOCKED;
       PrintFormat("DRAWDOWN_TRANSITION | state=BLOCKED_LATCHED | dd=%.4f%% | limit=%.4f%%", ddPct, InpMaxDrawdownPct);
-      SaveRuntimeState();
+      if(!SaveRuntimeState())
+        {
+         emergencyLock = true;
+         Print("DRAWDOWN_LATCH_PERSIST_FAILED | emergency lock remains active; manual review required");
+        }
      }
    if(drawdownLatched)
      {
@@ -1103,12 +1125,18 @@ bool AcquireInstanceLease()
    instanceLeaseKey = "TF107_DEMO_LEASE_" + StringFormat("%08X", HashString(identity));
    instanceToken = (double)GetTickCount();
    if(instanceToken <= 0.0) instanceToken = 1.0;
-   if(!GlobalVariableCheck(instanceLeaseKey)) GlobalVariableSet(instanceLeaseKey, 0.0);
+   if(!GlobalVariableCheck(instanceLeaseKey))
+      GlobalVariableSet(instanceLeaseKey, 0.0);
+   else if(InpManualLeaseReset)
+     {
+      PrintFormat("MANUAL_LEASE_RESET_REQUESTED | lease=%s | operator must confirm no other instance is active", instanceLeaseKey);
+      GlobalVariableSet(instanceLeaseKey, 0.0);
+      GlobalVariablesFlush();
+     }
    if(GlobalVariableSetOnCondition(instanceLeaseKey, instanceToken, 0.0))
      { instanceLeaseOwned = true; GlobalVariablesFlush(); return true; }
    double current = GlobalVariableGet(instanceLeaseKey);
-   if(current == instanceToken) { instanceLeaseOwned = true; return true; }
-   PrintFormat("INIT_FAILED_DUPLICATE_INSTANCE | lease=%s | existing_token=%.0f", instanceLeaseKey, current);
+   PrintFormat("INIT_FAILED_DUPLICATE_OR_ABANDONED_LEASE | lease=%s | existing_token=%.0f | set InpManualLeaseReset only after manual confirmation", instanceLeaseKey, current);
    return false;
   }
 
@@ -1124,7 +1152,13 @@ bool DetectExternalActivity()
    datetime now = TimeCurrent();
    if(externalActivitySince <= 0) externalActivitySince = now;
    if(!HistorySelect(externalActivitySince, now))
-     { Print("EXTERNAL_ACTIVITY_UNKNOWN | history unavailable; entries blocked"); return false; }
+     {
+      externalActivityDetected = true;
+      emergencyLock = true;
+      Print("EXTERNAL_ACTIVITY_UNKNOWN | history unavailable; entries blocked and manual review required");
+      SaveRuntimeState();
+      return false;
+     }
    bool clean = true;
    int total = HistoryDealsTotal();
    for(int i=0; i<total; i++)
@@ -1135,14 +1169,24 @@ bool DetectExternalActivity()
       long magic = HistoryDealGetInteger(deal, DEAL_MAGIC);
       string symbol = HistoryDealGetString(deal, DEAL_SYMBOL);
       if(dealType == DEAL_TYPE_BALANCE || dealType == DEAL_TYPE_CREDIT ||
-         (symbol == _Symbol && (ulong)magic != InpMagic))
+         (ulong)magic != InpMagic)
         {
          clean = false;
          PrintFormat("EXTERNAL_ACTIVITY_DETECTED | deal=%I64u | symbol=%s | magic=%I64d | type=%d", deal, symbol, magic, dealType);
         }
      }
-   externalActivitySince = now + 1;
-   if(!clean) { externalActivityDetected = true; SetEmergencyLock(true); }
+   if(!clean)
+     {
+      externalActivityDetected = true;
+      emergencyLock = true;
+      Print("EXTERNAL_ACTIVITY_ACCOUNT_SCOPE | entries blocked; manual review required");
+     }
+   else
+     {
+      // This is a local observation cut, not a broker-side universal watermark.
+      // Advance only after HistorySelect returned successfully.
+      externalActivitySince = now + 1;
+     }
    SaveRuntimeState();
    return clean;
   }
@@ -1186,7 +1230,8 @@ int OnInit()
    LoadPeakEquity();
    LoadRuntimeState();
    if(externalActivitySince <= 0) externalActivitySince = TimeCurrent();
-   DetectExternalActivity();
+   if(!DetectExternalActivity())
+      Print("INIT_EXTERNAL_ACTIVITY_CHECK_FAILED | emergency lock active");
    lastBarTime = iTime(_Symbol, _Period, 0);
 
    ulong ticket = 0;
@@ -1254,7 +1299,7 @@ void OnTick()
   {
    UpdatePeakEquity();
    UpdateDrawdownState();
-   DetectExternalActivity();
+   bool activityClean = DetectExternalActivity();
 
    // Even while emergency-locked, keep reconciling an accepted request so a
    // late-arriving position is still validated/protected after restart.
@@ -1263,7 +1308,7 @@ void OnTick()
       ReconcilePendingEntry();
       if(pendingEntryConfirmation) return;
      }
-   if(emergencyLock)
+   if(emergencyLock || !activityClean)
      {
       ManageEmergencyPosition();
       return;
