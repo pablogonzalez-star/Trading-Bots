@@ -50,6 +50,7 @@ enum DD_STATE { DD_NORMAL=0, DD_BLOCKED=1, DD_RECOVERED=2 };
 DD_STATE drawdownState = DD_NORMAL;
 string   peakVariableName = "";
 string   stateVariablePrefix = "";
+string   stateReadPrefix = "";
 bool     activePositionSnapshot = false;
 bool     runtimeStateCorrupt = false;
 bool     drawdownLatched = false;
@@ -135,7 +136,7 @@ void LogTradeResult(const string action, const bool localResult)
 
 string StateKey(const string suffix)
   {
-   return stateVariablePrefix + suffix;
+   return (stateReadPrefix == "" ? stateVariablePrefix : stateReadPrefix) + suffix;
   }
 
 bool SetStateValue(const string suffix, const double value)
@@ -194,9 +195,77 @@ bool VerifyRuntimeStatePublication()
    return true;
   }
 
+bool IsRuntimeStatePublicationValid(const string prefix)
+  {
+   string previousReadPrefix = stateReadPrefix;
+   stateReadPrefix = prefix;
+   bool valid = VerifyRuntimeStatePublication();
+   stateReadPrefix = previousReadPrefix;
+   return valid;
+  }
+
+bool HasCommittedRuntimeState(const string prefix)
+  {
+   string required[] = {"VERSION", "COMMIT", "PENDING", "EMERGENCY", "DDLATCH",
+                        "ACTTIME", "TIME", "TYPE", "VOLUME", "ENTRY", "FILL", "SL",
+                        "ACTIVE", "ACTYPE", "ACVOL", "ACENTRY", "ACSL",
+                        "ORDER_LO", "ORDER_HI", "DEAL_LO", "DEAL_HI",
+                        "ACTICKET_LO", "ACTICKET_HI"};
+   for(int i = 0; i < ArraySize(required); i++)
+      if(!GlobalVariableCheck(prefix + required[i])) return false;
+   return (GlobalVariableGet(prefix + "VERSION") == 1.0 &&
+           GlobalVariableGet(prefix + "COMMIT") == 1.0);
+  }
+
+bool BackupRuntimeState()
+  {
+   if(MQLInfoInteger(MQL_TESTER) || stateVariablePrefix == "") return true;
+   string previousReadPrefix = stateReadPrefix;
+   string backupA = stateVariablePrefix + "BACKUP_A_";
+   string backupB = stateVariablePrefix + "BACKUP_B_";
+   bool aValid = IsRuntimeStatePublicationValid(backupA);
+   bool bValid = IsRuntimeStatePublicationValid(backupB);
+   string targetPrefix = (!aValid ? backupA : (!bValid ? backupB : backupA));
+   stateReadPrefix = targetPrefix;
+   bool ok = SetStateValue("COMMIT", 0.0);
+   GlobalVariablesFlush();
+   ok = SetStateValue("VERSION", 1.0) && ok;
+   ok = SetStateValue("PENDING", pendingEntryConfirmation ? 1.0 : 0.0) && ok;
+   ok = SetStateValue("EMERGENCY", emergencyLock ? 1.0 : 0.0) && ok;
+   ok = SetStateValue("DDLATCH", drawdownLatched ? 1.0 : 0.0) && ok;
+   ok = SetStateValue("ACTTIME", (double)externalActivitySince) && ok;
+   ok = SetStateValue("TIME", (double)pendingEntryTime) && ok;
+   ok = SaveTicket("ORDER", pendingOrderTicket) && ok;
+   ok = SaveTicket("DEAL", pendingDealTicket) && ok;
+   ok = SetStateValue("TYPE", (double)pendingOrderType) && ok;
+   ok = SetStateValue("VOLUME", pendingRequestedVolume) && ok;
+   ok = SetStateValue("ENTRY", pendingRequestedEntry) && ok;
+   ok = SetStateValue("FILL", pendingReportedFillPrice) && ok;
+   ok = SetStateValue("SL", pendingRequestedSL) && ok;
+   ok = SetStateValue("ACTIVE", activePositionSnapshot ? 1.0 : 0.0) && ok;
+   ok = SaveTicket("ACTICKET", activePositionTicket) && ok;
+   ok = SetStateValue("ACTYPE", (double)activePositionType) && ok;
+   ok = SetStateValue("ACVOL", activePositionVolume) && ok;
+   ok = SetStateValue("ACENTRY", activePositionEntry) && ok;
+   ok = SetStateValue("ACSL", activePositionSL) && ok;
+   ok = ok && SetStateValue("COMMIT", 1.0);
+   GlobalVariablesFlush();
+   bool verified = ok && VerifyRuntimeStatePublication();
+   stateReadPrefix = previousReadPrefix;
+   if(!verified) Print("RUNTIME_BACKUP_WRITE_FAILED | previous valid backup slot preserved");
+   return verified;
+  }
+
 bool SaveRuntimeState()
   {
    if(MQLInfoInteger(MQL_TESTER) || stateVariablePrefix == "") return true;
+   if(runtimeStateCorrupt)
+     {
+      Print("RUNTIME_STATE_CORRUPT | publication refused; preserve evidence for manual review");
+      return false;
+     }
+   stateReadPrefix = "";
+   if(!BackupRuntimeState()) return false;
 
    // Publish an incomplete marker before changing any other field.
    bool ok = SetStateValue("COMMIT", 0.0);
@@ -247,6 +316,32 @@ bool SaveRuntimeState()
 void LoadRuntimeState()
   {
    if(MQLInfoInteger(MQL_TESTER)) return;
+   stateReadPrefix = "";
+   bool primaryVersion = GlobalVariableCheck(StateKey("VERSION"));
+   bool primaryCommit = GlobalVariableCheck(StateKey("COMMIT"));
+   bool primaryValid = (primaryVersion && primaryCommit &&
+                        GlobalVariableGet(StateKey("VERSION")) == 1.0 &&
+                        GlobalVariableGet(StateKey("COMMIT")) == 1.0);
+   if(!primaryValid)
+     {
+      string backupA = stateVariablePrefix + "BACKUP_A_";
+      string backupB = stateVariablePrefix + "BACKUP_B_";
+      string backupPrefix = "";
+      if(HasCommittedRuntimeState(backupA)) backupPrefix = backupA;
+      else if(HasCommittedRuntimeState(backupB)) backupPrefix = backupB;
+      else
+        {
+         // Compatibility with the single-backup format from the earlier patch.
+         string legacyBackup = stateVariablePrefix + "BACKUP_";
+         if(HasCommittedRuntimeState(legacyBackup)) backupPrefix = legacyBackup;
+        }
+      if(backupPrefix != "")
+        {
+         stateReadPrefix = backupPrefix;
+         Print("RUNTIME_STATE_RECOVERED_FROM_BACKUP | primary state unavailable");
+        }
+      else if(!primaryVersion && !primaryCommit) return;
+     }
    bool hasVersion = GlobalVariableCheck(StateKey("VERSION"));
    bool hasCommit = GlobalVariableCheck(StateKey("COMMIT"));
    if(!hasVersion && !hasCommit) return;
@@ -820,7 +915,8 @@ void ManageEmergencyPosition()
       // Never replace a live SL with an older, less protective snapshot.
       if(snapshotMismatch && currentSLValid && !IsMoreProtectiveSL(type, activePositionSL, currentSL))
         {
-         SaveActivePositionSnapshot(ticket);
+         SetEmergencyLock(true);
+         PrintFormat("EMERGENCY_SNAPSHOT_NOT_PROTECTIVE | ticket=%I64u | live SL retained; manual review required", ticket);
          continue;
         }
 
@@ -837,9 +933,25 @@ void ManageEmergencyPosition()
             double tick = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
             if(tick > 0.0 && MathAbs(restoredSL - activePositionSL) <= tick * 0.5)
               {
-               SaveActivePositionSnapshot(ticket);
-               continue;
+               if(!SaveActivePositionSnapshot(ticket))
+                 {
+                  SetEmergencyLock(true);
+                  PrintFormat("EMERGENCY_RECOVERY_SNAPSHOT_FAILED | ticket=%I64u", ticket);
+                 }
+               else
+                 {
+                  continue;
+                 }
               }
+           }
+
+         // A valid live SL is preferable to closing, but an unconfirmed
+         // restoration must never be treated as normal operation.
+         if(snapshotMismatch && currentSLValid)
+           {
+            SetEmergencyLock(true);
+            PrintFormat("EMERGENCY_RECOVERY_UNCONFIRMED | ticket=%I64u | live SL retained; manual review required", ticket);
+            continue;
            }
         }
 
