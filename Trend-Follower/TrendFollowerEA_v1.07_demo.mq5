@@ -51,6 +51,7 @@ DD_STATE drawdownState = DD_NORMAL;
 string   peakVariableName = "";
 string   stateVariablePrefix = "";
 string   stateReadPrefix = "";
+double   runtimeStateGeneration = 0.0;
 bool     activePositionSnapshot = false;
 bool     runtimeStateCorrupt = false;
 bool     drawdownLatched = false;
@@ -173,6 +174,7 @@ bool StateValueMatches(const string suffix, const double expected)
 bool VerifyRuntimeStatePublication()
   {
    if(!StateValueMatches("VERSION", 1.0) || !StateValueMatches("COMMIT", 1.0) ||
+      !StateValueMatches("GEN", runtimeStateGeneration) ||
       !StateValueMatches("PENDING", pendingEntryConfirmation ? 1.0 : 0.0) ||
       !StateValueMatches("EMERGENCY", emergencyLock ? 1.0 : 0.0) ||
       !StateValueMatches("DDLATCH", drawdownLatched ? 1.0 : 0.0) ||
@@ -204,7 +206,7 @@ bool IsRuntimeStatePublicationValid(const string prefix)
    return valid;
   }
 
-bool HasCommittedRuntimeState(const string prefix)
+bool HasCommittedRuntimeState(const string prefix, const bool requireGeneration=true)
   {
    string required[] = {"VERSION", "COMMIT", "PENDING", "EMERGENCY", "DDLATCH",
                         "ACTTIME", "TIME", "TYPE", "VOLUME", "ENTRY", "FILL", "SL",
@@ -214,7 +216,14 @@ bool HasCommittedRuntimeState(const string prefix)
    for(int i = 0; i < ArraySize(required); i++)
       if(!GlobalVariableCheck(prefix + required[i])) return false;
    return (GlobalVariableGet(prefix + "VERSION") == 1.0 &&
-           GlobalVariableGet(prefix + "COMMIT") == 1.0);
+           GlobalVariableGet(prefix + "COMMIT") == 1.0 &&
+           (!requireGeneration || GlobalVariableCheck(prefix + "GEN")));
+  }
+
+double CommittedGeneration(const string prefix)
+  {
+   if(!HasCommittedRuntimeState(prefix, false) || !GlobalVariableCheck(prefix + "GEN")) return 0.0;
+   return GlobalVariableGet(prefix + "GEN");
   }
 
 bool BackupRuntimeState()
@@ -223,13 +232,15 @@ bool BackupRuntimeState()
    string previousReadPrefix = stateReadPrefix;
    string backupA = stateVariablePrefix + "BACKUP_A_";
    string backupB = stateVariablePrefix + "BACKUP_B_";
-   bool aValid = IsRuntimeStatePublicationValid(backupA);
-   bool bValid = IsRuntimeStatePublicationValid(backupB);
-   string targetPrefix = (!aValid ? backupA : (!bValid ? backupB : backupA));
+   bool aValid = HasCommittedRuntimeState(backupA, false);
+   bool bValid = HasCommittedRuntimeState(backupB, false);
+   string targetPrefix = (!aValid ? backupA : (!bValid ? backupB :
+                         (CommittedGeneration(backupA) <= CommittedGeneration(backupB) ? backupA : backupB)));
    stateReadPrefix = targetPrefix;
    bool ok = SetStateValue("COMMIT", 0.0);
    GlobalVariablesFlush();
    ok = SetStateValue("VERSION", 1.0) && ok;
+   ok = SetStateValue("GEN", runtimeStateGeneration) && ok;
    ok = SetStateValue("PENDING", pendingEntryConfirmation ? 1.0 : 0.0) && ok;
    ok = SetStateValue("EMERGENCY", emergencyLock ? 1.0 : 0.0) && ok;
    ok = SetStateValue("DDLATCH", drawdownLatched ? 1.0 : 0.0) && ok;
@@ -265,13 +276,23 @@ bool SaveRuntimeState()
       return false;
      }
    stateReadPrefix = "";
-   if(!BackupRuntimeState()) return false;
+   runtimeStateGeneration += 1.0;
+   if(!BackupRuntimeState())
+     {
+      runtimeStateCorrupt = true;
+      emergencyLock = true;
+      SetStateValue("COMMIT", 0.0);
+      GlobalVariablesFlush();
+      Print("RUNTIME_BACKUP_WRITE_FAILED | emergency lock enabled; publication refused");
+      return false;
+     }
 
    // Publish an incomplete marker before changing any other field.
    bool ok = SetStateValue("COMMIT", 0.0);
    GlobalVariablesFlush();
 
    ok = SetStateValue("VERSION", 1.0) && ok;
+   ok = SetStateValue("GEN", runtimeStateGeneration) && ok;
    ok = SetStateValue("PENDING", pendingEntryConfirmation ? 1.0 : 0.0) && ok;
    ok = SetStateValue("EMERGENCY", emergencyLock ? 1.0 : 0.0) && ok;
    ok = SetStateValue("DDLATCH", drawdownLatched ? 1.0 : 0.0) && ok;
@@ -319,21 +340,23 @@ void LoadRuntimeState()
    stateReadPrefix = "";
    bool primaryVersion = GlobalVariableCheck(StateKey("VERSION"));
    bool primaryCommit = GlobalVariableCheck(StateKey("COMMIT"));
-   bool primaryValid = (primaryVersion && primaryCommit &&
-                        GlobalVariableGet(StateKey("VERSION")) == 1.0 &&
-                        GlobalVariableGet(StateKey("COMMIT")) == 1.0);
+   bool primaryValid = HasCommittedRuntimeState(stateVariablePrefix, false);
    if(!primaryValid)
      {
       string backupA = stateVariablePrefix + "BACKUP_A_";
       string backupB = stateVariablePrefix + "BACKUP_B_";
       string backupPrefix = "";
-      if(HasCommittedRuntimeState(backupA)) backupPrefix = backupA;
-      else if(HasCommittedRuntimeState(backupB)) backupPrefix = backupB;
+      bool backupAValid = HasCommittedRuntimeState(backupA, false);
+      bool backupBValid = HasCommittedRuntimeState(backupB, false);
+      if(backupAValid && backupBValid)
+         backupPrefix = (CommittedGeneration(backupA) >= CommittedGeneration(backupB) ? backupA : backupB);
+      else if(backupAValid) backupPrefix = backupA;
+      else if(backupBValid) backupPrefix = backupB;
       else
         {
          // Compatibility with the single-backup format from the earlier patch.
          string legacyBackup = stateVariablePrefix + "BACKUP_";
-         if(HasCommittedRuntimeState(legacyBackup)) backupPrefix = legacyBackup;
+         if(HasCommittedRuntimeState(legacyBackup, false)) backupPrefix = legacyBackup;
         }
       if(backupPrefix != "")
         {
@@ -409,6 +432,7 @@ void LoadRuntimeState()
    activePositionVolume = GlobalVariableGet(StateKey("ACVOL"));
    activePositionEntry = GlobalVariableGet(StateKey("ACENTRY"));
    activePositionSL = GlobalVariableGet(StateKey("ACSL"));
+   runtimeStateGeneration = GlobalVariableCheck(StateKey("GEN")) ? GlobalVariableGet(StateKey("GEN")) : 0.0;
    PrintFormat("RUNTIME_STATE_RECOVERED | pending=%s | emergency_lock=%s | order=%I64u | deal=%I64u",
                pendingEntryConfirmation ? "true" : "false", emergencyLock ? "true" : "false",
                pendingOrderTicket, pendingDealTicket);
@@ -1391,7 +1415,8 @@ bool DetectExternalActivity()
       externalActivityDetected = true;
       emergencyLock = true;
       Print("EXTERNAL_ACTIVITY_UNKNOWN | history unavailable; entries blocked and manual review required");
-      SaveRuntimeState();
+      if(!SaveRuntimeState())
+         Print("EXTERNAL_ACTIVITY_PERSIST_FAILED | emergency lock remains active");
       return false;
      }
    bool clean = true;
@@ -1404,7 +1429,8 @@ bool DetectExternalActivity()
          externalActivityDetected = true;
          emergencyLock = true;
          Print("EXTERNAL_ACTIVITY_HISTORY_READ_FAILED | entries blocked; manual review required");
-         SaveRuntimeState();
+         if(!SaveRuntimeState())
+            Print("EXTERNAL_ACTIVITY_PERSIST_FAILED | emergency lock remains active");
          return false;
         }
       long dealType = HistoryDealGetInteger(deal, DEAL_TYPE);
@@ -1429,7 +1455,12 @@ bool DetectExternalActivity()
       // examined; the overlap catches delayed deals and avoids inverted ranges.
       externalActivitySince = (now > 2 ? now - 2 : 0);
      }
-   SaveRuntimeState();
+   if(!SaveRuntimeState())
+     {
+      emergencyLock = true;
+      Print("EXTERNAL_ACTIVITY_PERSIST_FAILED | entries blocked; manual review required");
+      return false;
+     }
    return clean;
   }
 
