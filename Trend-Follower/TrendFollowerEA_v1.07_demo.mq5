@@ -319,7 +319,7 @@ void LoadRuntimeState()
                pendingOrderTicket, pendingDealTicket);
   }
 
-void ClearPendingRuntimeState()
+bool ClearPendingRuntimeState()
   {
    pendingEntryConfirmation = false;
    pendingEntryTime = 0;
@@ -330,39 +330,63 @@ void ClearPendingRuntimeState()
    pendingReportedFillPrice = 0.0;
    pendingRequestedSL = 0.0;
    pendingLogIssued = false;
-   SaveRuntimeState();
+   if(!SaveRuntimeState())
+     {
+      emergencyLock = true;
+      Print("PENDING_STATE_CLEAR_PERSIST_FAILED | manual review required");
+      return false;
+     }
+   return true;
   }
 
-void SaveActivePositionSnapshot(const ulong ticket)
+bool SaveActivePositionSnapshot(const ulong ticket)
   {
-   if(!PositionSelectByTicket(ticket)) return;
+   if(!PositionSelectByTicket(ticket)) return false;
    activePositionSnapshot = true;
    activePositionTicket = ticket;
    activePositionType = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
    activePositionVolume = PositionGetDouble(POSITION_VOLUME);
    activePositionEntry = PositionGetDouble(POSITION_PRICE_OPEN);
    activePositionSL = PositionGetDouble(POSITION_SL);
-   SaveRuntimeState();
+   if(!SaveRuntimeState())
+     {
+      emergencyLock = true;
+      PrintFormat("ACTIVE_POSITION_SNAPSHOT_PERSIST_FAILED | ticket=%I64u | manual review required", ticket);
+      return false;
+     }
    PrintFormat("ACTIVE_POSITION_SNAPSHOT_SAVED | ticket=%I64u | type=%s | volume=%.8f | entry=%.*f | SL=%.*f",
                ticket, activePositionType == POSITION_TYPE_BUY ? "BUY" : "SELL",
                activePositionVolume, _Digits, activePositionEntry, _Digits, activePositionSL);
+   return true;
   }
 
-void ClearActivePositionSnapshot()
+bool ClearActivePositionSnapshot()
   {
    activePositionSnapshot = false;
    activePositionTicket = 0;
    activePositionVolume = 0.0;
    activePositionEntry = 0.0;
    activePositionSL = 0.0;
-   SaveRuntimeState();
+   if(!SaveRuntimeState())
+     {
+      emergencyLock = true;
+      Print("ACTIVE_POSITION_SNAPSHOT_CLEAR_PERSIST_FAILED | manual review required");
+      return false;
+     }
+   return true;
   }
 
-void SetEmergencyLock(const bool locked)
+bool SetEmergencyLock(const bool locked)
   {
    emergencyLock = locked;
-   SaveRuntimeState();
+   if(!SaveRuntimeState())
+     {
+      emergencyLock = true;
+      Print("EMERGENCY_LOCK_PERSIST_FAILED | manual review required");
+      return false;
+     }
    if(locked) Print("EMERGENCY_LOCK_PERSISTED | manual review required");
+   return true;
   }
 
 bool ExistingStopValid(const ENUM_POSITION_TYPE type, const double sl,
@@ -414,9 +438,13 @@ bool ValidateRecoveredPosition(const ulong ticket)
                stopNotWorseOK ? "true" : "false");
    if(identityOK && snapshotOK && volumeOK && priceOK && stopExistingOK && stopNotWorseOK)
      {
-      PrintFormat("RECOVERED_POSITION_VALIDATED | ticket=%I64u", ticket);
       // If the live SL is more protective, make that the new recovery baseline.
-      SaveActivePositionSnapshot(ticket);
+      if(!SaveActivePositionSnapshot(ticket))
+        {
+         SetEmergencyLock(true);
+         return false;
+        }
+      PrintFormat("RECOVERED_POSITION_VALIDATED | ticket=%I64u", ticket);
       return true;
      }
    if(sl <= 0.0)
@@ -755,9 +783,17 @@ bool ValidateConfirmedPosition(const ulong ticket)
       return false;
      }
 
+   if(!SaveActivePositionSnapshot(ticket))
+     {
+      SetEmergencyLock(true);
+      return false;
+     }
+   if(!ClearPendingRuntimeState())
+     {
+      SetEmergencyLock(true);
+      return false;
+     }
    PrintFormat("ENTRY_CONFIRMATION_FULLY_VALIDATED | ticket=%I64u", ticket);
-   SaveActivePositionSnapshot(ticket);
-   ClearPendingRuntimeState();
    return true;
   }
 
