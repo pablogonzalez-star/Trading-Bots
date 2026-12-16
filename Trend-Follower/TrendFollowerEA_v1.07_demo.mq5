@@ -278,7 +278,8 @@ string StateKey(const string suffix)
 
 bool SetStateValue(const string suffix, const double value)
   {
-   return GlobalVariableSet(StateKey(suffix), value);
+   datetime modified = GlobalVariableSet(StateKey(suffix), value);
+   return modified > 0;
   }
 
 bool SaveTicket(const string key, const ulong value)
@@ -371,19 +372,20 @@ bool TicketsEqual(const string prefix, const string first, const string second);
 bool HasCommittedRuntimeState(const string prefix, const bool requireGeneration=true,
                               const bool allowLegacyMigration=false)
   {
-   string required[] = {"VERSION", "COMMIT", "PENDING", "EMERGENCY", "DDLATCH", "BASELINE",
-                        "ACTTIME", "TIME", "TYPE", "VOLUME", "ENTRY", "FILL", "SL",
-                        "ACTIVE", "ACTYPE", "ACVOL", "ACENTRY", "ACSL",
-                        "ORDER_LO", "ORDER_HI", "DEAL_LO", "DEAL_HI",
-                        "ACTICKET_LO", "ACTICKET_HI"};
+   string required[27] = {"VERSION", "COMMIT", "PENDING", "EMERGENCY", "DDLATCH", "BASELINE",
+                          "ACTTIME", "TIME", "TYPE", "VOLUME", "ENTRY", "FILL", "SL",
+                          "ACTIVE", "ACTYPE", "ACVOL", "ACENTRY", "ACSL",
+                          "ORDER_LO", "ORDER_HI", "DEAL_LO", "DEAL_HI",
+                          "ACTICKET_LO", "ACTICKET_HI", "", "", ""};
+   int requiredCount = 24;
    if(!allowLegacyMigration)
      {
-      ArrayResize(required, ArraySize(required) + 3);
-      required[ArraySize(required) - 3] = "CLOSE";
-      required[ArraySize(required) - 2] = "CLOSETICKET_LO";
-      required[ArraySize(required) - 1] = "CLOSETICKET_HI";
+      required[24] = "CLOSE";
+      required[25] = "CLOSETICKET_LO";
+      required[26] = "CLOSETICKET_HI";
+      requiredCount = 27;
      }
-   for(int i = 0; i < ArraySize(required); i++)
+   for(int i = 0; i < requiredCount; i++)
       if(!GlobalVariableCheck(prefix + required[i])) return false;
    if(GlobalVariableGet(prefix + "VERSION") != 1.0 || GlobalVariableGet(prefix + "COMMIT") != 1.0) return false;
    if(requireGeneration && !ValidStateNumber(prefix, "GEN")) return false;
@@ -404,15 +406,16 @@ bool HasCommittedRuntimeState(const string prefix, const bool requireGeneration=
       !ValidStateInteger(prefix, "ACTYPE", 0.0, 1.0) ||
       !ValidStateNumber(prefix, "ACVOL") || !ValidStateNumber(prefix, "ACENTRY") ||
       !ValidStateNumber(prefix, "ACSL")) return false;
-   string ticketParts[] = {"ORDER_LO", "ORDER_HI", "DEAL_LO", "DEAL_HI",
-                           "ACTICKET_LO", "ACTICKET_HI"};
+   string ticketParts[8] = {"ORDER_LO", "ORDER_HI", "DEAL_LO", "DEAL_HI",
+                            "ACTICKET_LO", "ACTICKET_HI", "", ""};
+   int ticketPartsCount = 6;
    if(!allowLegacyMigration)
      {
-      ArrayResize(ticketParts, ArraySize(ticketParts) + 2);
-      ticketParts[ArraySize(ticketParts) - 2] = "CLOSETICKET_LO";
-      ticketParts[ArraySize(ticketParts) - 1] = "CLOSETICKET_HI";
+      ticketParts[6] = "CLOSETICKET_LO";
+      ticketParts[7] = "CLOSETICKET_HI";
+      ticketPartsCount = 8;
      }
-   for(int i = 0; i < ArraySize(ticketParts); i++)
+   for(int i = 0; i < ticketPartsCount; i++)
       if(!ValidStateInteger(prefix, ticketParts[i], 0.0, 4294967295.0)) return false;
    bool pending = (GlobalVariableGet(prefix + "PENDING") > 0.5);
    if(pending)
