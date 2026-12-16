@@ -1798,7 +1798,10 @@ void ReleaseInstanceLease()
         { exposureOrStateUnknown = true; break; }
       if(!PositionSelectByTicket(ticket))
         { exposureOrStateUnknown = true; break; }
-      if((ulong)PositionGetInteger(POSITION_MAGIC) == InpMagic)
+      long positionMagic = 0;
+      if(!PositionGetInteger(POSITION_MAGIC, positionMagic))
+        { exposureOrStateUnknown = true; break; }
+      if((ulong)positionMagic == InpMagic)
         { exposureFound = true; break; }
      }
    if(!exposureFound && !exposureOrStateUnknown)
@@ -1809,7 +1812,10 @@ void ReleaseInstanceLease()
            { exposureOrStateUnknown = true; break; }
          if(!OrderSelect(ticket))
            { exposureOrStateUnknown = true; break; }
-         if((ulong)OrderGetInteger(ORDER_MAGIC) == InpMagic)
+         long orderMagic = 0;
+         if(!OrderGetInteger(ORDER_MAGIC, orderMagic))
+           { exposureOrStateUnknown = true; break; }
+         if((ulong)orderMagic == InpMagic)
            { exposureFound = true; break; }
         }
    if(exposureFound || exposureOrStateUnknown || pendingEntryConfirmation || emergencyClosePending || runtimeStateCorrupt)
