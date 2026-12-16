@@ -1788,8 +1788,29 @@ bool MaintainInstanceLease()
 
 void ReleaseInstanceLease()
   {
-   if(instanceLeaseOwned && instanceLeaseKey != "")
-      GlobalVariableSetOnCondition(instanceLeaseKey, 0.0, instanceToken);
+   if(!instanceLeaseOwned || instanceLeaseKey == "") return;
+   bool exposureFound = false;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket != 0 && (ulong)PositionGetInteger(POSITION_MAGIC) == InpMagic)
+        { exposureFound = true; break; }
+     }
+   if(!exposureFound)
+      for(int i = OrdersTotal() - 1; i >= 0; i--)
+        {
+         ulong ticket = OrderGetTicket(i);
+         if(ticket != 0 && (ulong)OrderGetInteger(ORDER_MAGIC) == InpMagic)
+           { exposureFound = true; break; }
+        }
+   if(exposureFound || pendingEntryConfirmation || emergencyClosePending || runtimeStateCorrupt)
+     {
+      Print("LEASE_RETAINED_ON_DEINIT | exposure_or_unreconciled_state_present; manual cleanup required");
+      return;
+     }
+   bool released = GlobalVariableSetOnCondition(instanceLeaseKey, 0.0, instanceToken);
+   if(!released)
+      Print("LEASE_RELEASE_UNVERIFIED | lease retained; manual cleanup required");
    instanceLeaseOwned = false;
   }
 
