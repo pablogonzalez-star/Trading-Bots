@@ -65,6 +65,7 @@ bool     runtimeStateEvidence = false;
 bool     runtimeStateLegacyLoaded = false;
 bool     drawdownLatched = false;
 bool     manualReviewRequired = false;
+bool     manualReviewPersistenceHealthy = true;
 datetime externalActivitySince = 0;
 datetime activityLastScanTime = 0;
 datetime controlStartTime = 0;
@@ -121,7 +122,7 @@ string BuildAccountReviewKey()
    return "TF107_DEMO_ACCOUNT_MANUAL_REVIEW_" + StringFormat("%08X", HashString(identity));
   }
 
-void MarkAccountManualReview(const string reason);
+bool MarkAccountManualReview(const string reason);
 
 bool LoadAccountSafetyState()
   {
@@ -192,25 +193,39 @@ bool PersistAccountSafetyState()
    return verified && reviewWritten;
   }
 
-void MarkAccountManualReview(const string reason)
+bool MarkAccountManualReview(const string reason)
   {
    manualReviewRequired = true;
+   manualReviewPersistenceHealthy = false;
    drawdownLatched = true;
    drawdownState = DD_BLOCKED;
    emergencyLock = true;
+   bool safetyVerified = true;
+   bool reviewVerified = true;
    if(accountSafetyKey != "")
      {
-      GlobalVariableSet(accountSafetyKey, 1.0);
+      bool written = GlobalVariableSet(accountSafetyKey, 1.0);
       GlobalVariablesFlush();
-      accountSafetyPersisted = 1.0;
+      safetyVerified = written && GlobalVariableCheck(accountSafetyKey) &&
+                       GlobalVariableGet(accountSafetyKey) == 1.0;
+      if(safetyVerified) accountSafetyPersisted = 1.0;
      }
+   else safetyVerified = false;
    if(accountReviewKey != "")
      {
-      GlobalVariableSet(accountReviewKey, 1.0);
+      bool written = GlobalVariableSet(accountReviewKey, 1.0);
       GlobalVariablesFlush();
-      accountReviewPersisted = 1.0;
+      reviewVerified = written && GlobalVariableCheck(accountReviewKey) &&
+                       GlobalVariableGet(accountReviewKey) == 1.0;
+      if(reviewVerified) accountReviewPersisted = 1.0;
      }
-   PrintFormat("ACCOUNT_MANUAL_REVIEW_LATCHED | reason=%s", reason);
+   else reviewVerified = false;
+   manualReviewPersistenceHealthy = safetyVerified && reviewVerified;
+   PrintFormat("ACCOUNT_MANUAL_REVIEW_LATCHED | reason=%s | persisted=%s",
+               reason, manualReviewPersistenceHealthy ? "true" : "false");
+   if(!manualReviewPersistenceHealthy)
+      Print("ACCOUNT_MANUAL_REVIEW_PERSISTENCE_UNVERIFIED | fail-closed; no trading permitted");
+   return manualReviewPersistenceHealthy;
   }
 
 //+------------------------------------------------------------------+
