@@ -1860,6 +1860,11 @@ void ReleaseInstanceLease()
 
 bool DetectExternalActivity()
   {
+   // Strategy Tester has no external terminal activity boundary equivalent
+   // to a live/demo session. Its initial balance deal is synthetic and must
+   // not block historical signal evaluation. Demo/live behavior is unchanged.
+   if(MQLInfoInteger(MQL_TESTER)) return true;
+
    datetime now = TimeCurrent();
    const int scanIntervalSeconds = 5;
    const int historyOverlapSeconds = 3600;
