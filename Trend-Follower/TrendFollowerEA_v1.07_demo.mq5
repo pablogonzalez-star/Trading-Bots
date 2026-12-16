@@ -52,7 +52,9 @@ enum DD_STATE { DD_NORMAL=0, DD_BLOCKED=1, DD_RECOVERED=2 };
 DD_STATE drawdownState = DD_NORMAL;
 string   peakVariableName = "";
 string   accountSafetyKey = "";
+string   accountReviewKey = "";
 double   accountSafetyPersisted = -1.0;
+double   accountReviewPersisted = -1.0;
 string   stateVariablePrefix = "";
 string   stateReadPrefix = "";
 double   runtimeStateGeneration = 0.0;
@@ -60,7 +62,9 @@ bool     activePositionSnapshot = false;
 bool     runtimeStateCorrupt = false;
 bool     runtimeStateLoaded = false;
 bool     runtimeStateEvidence = false;
+bool     runtimeStateLegacyLoaded = false;
 bool     drawdownLatched = false;
+bool     manualReviewRequired = false;
 datetime externalActivitySince = 0;
 datetime activityLastScanTime = 0;
 datetime controlStartTime = 0;
@@ -69,6 +73,7 @@ bool     peakPersistenceHealthy = true;
 string   instanceLeaseKey = "";
 double   instanceToken = 0.0;
 bool     instanceLeaseOwned = false;
+datetime lastLeaseHeartbeat = 0;
 ulong    activePositionTicket = 0;
 ENUM_POSITION_TYPE activePositionType = POSITION_TYPE_BUY;
 double   activePositionVolume = 0.0;
@@ -108,27 +113,54 @@ string BuildAccountSafetyKey()
    return "TF107_DEMO_ACCOUNT_SAFETY_" + StringFormat("%08X", HashString(identity));
   }
 
+string BuildAccountReviewKey()
+  {
+   string identity = StringFormat("%I64d|%s|%s", AccountInfoInteger(ACCOUNT_LOGIN),
+                                  AccountInfoString(ACCOUNT_SERVER),
+                                  MQLInfoInteger(MQL_TESTER) ? "TESTER" : "TERMINAL");
+   return "TF107_DEMO_ACCOUNT_MANUAL_REVIEW_" + StringFormat("%08X", HashString(identity));
+  }
+
 void MarkAccountManualReview(const string reason);
 
 bool LoadAccountSafetyState()
   {
    if(MQLInfoInteger(MQL_TESTER) || accountSafetyKey == "") return true;
-   if(!GlobalVariableCheck(accountSafetyKey)) return true;
-   double value = GlobalVariableGet(accountSafetyKey);
-   if(!MathIsValidNumber(value) || (value != 0.0 && value != 1.0))
+   if(GlobalVariableCheck(accountSafetyKey))
      {
-      runtimeStateCorrupt = true;
-      MarkAccountManualReview("account_safety_state_corrupt");
-      Print("ACCOUNT_SAFETY_STATE_CORRUPT | manual review required");
-      return false;
+      double value = GlobalVariableGet(accountSafetyKey);
+      if(!MathIsValidNumber(value) || (value != 0.0 && value != 1.0))
+        {
+         runtimeStateCorrupt = true;
+         MarkAccountManualReview("account_safety_state_corrupt");
+         Print("ACCOUNT_SAFETY_STATE_CORRUPT | manual review required");
+         return false;
+        }
+      accountSafetyPersisted = value;
+      if(value > 0.5)
+        {
+         drawdownLatched = true;
+         drawdownState = DD_BLOCKED;
+         emergencyLock = true;
+         Print("ACCOUNT_SAFETY_LATCH_RECOVERED | entries blocked");
+        }
      }
-   accountSafetyPersisted = value;
-   if(value > 0.5)
+   if(accountReviewKey != "" && GlobalVariableCheck(accountReviewKey))
      {
-      drawdownLatched = true;
-      drawdownState = DD_BLOCKED;
-      emergencyLock = true;
-      Print("ACCOUNT_SAFETY_LATCH_RECOVERED | entries blocked");
+      double review = GlobalVariableGet(accountReviewKey);
+      if(!MathIsValidNumber(review) || (review != 0.0 && review != 1.0))
+        {
+         runtimeStateCorrupt = true;
+         MarkAccountManualReview("account_review_state_corrupt");
+         return false;
+        }
+      accountReviewPersisted = review;
+      if(review > 0.5)
+        {
+         manualReviewRequired = true;
+         emergencyLock = true;
+         Print("ACCOUNT_MANUAL_REVIEW_RECOVERED | entries blocked");
+        }
      }
    return true;
   }
@@ -137,17 +169,32 @@ bool PersistAccountSafetyState()
   {
    if(MQLInfoInteger(MQL_TESTER) || accountSafetyKey == "") return true;
    double value = drawdownLatched ? 1.0 : 0.0;
-   if(accountSafetyPersisted == value && GlobalVariableCheck(accountSafetyKey)) return true;
-   bool written = GlobalVariableSet(accountSafetyKey, value);
-   GlobalVariablesFlush();
-   bool verified = written && GlobalVariableCheck(accountSafetyKey) &&
-                   GlobalVariableGet(accountSafetyKey) == value;
-   if(verified) accountSafetyPersisted = value;
-   return verified;
+   bool verified = (accountSafetyPersisted == value && GlobalVariableCheck(accountSafetyKey));
+   if(!verified)
+     {
+      bool written = GlobalVariableSet(accountSafetyKey, value);
+      GlobalVariablesFlush();
+      verified = written && GlobalVariableCheck(accountSafetyKey) &&
+                 GlobalVariableGet(accountSafetyKey) == value;
+      if(verified) accountSafetyPersisted = value;
+     }
+   bool reviewValue = manualReviewRequired ? 1.0 : 0.0;
+   bool reviewWritten = (accountReviewKey == "" ||
+                         (accountReviewPersisted == reviewValue && GlobalVariableCheck(accountReviewKey)) ||
+                         GlobalVariableSet(accountReviewKey, reviewValue));
+   if(reviewWritten && accountReviewKey != "")
+     {
+      GlobalVariablesFlush();
+      reviewWritten = GlobalVariableCheck(accountReviewKey) &&
+                      GlobalVariableGet(accountReviewKey) == reviewValue;
+      if(reviewWritten) accountReviewPersisted = reviewValue;
+     }
+   return verified && reviewWritten;
   }
 
 void MarkAccountManualReview(const string reason)
   {
+   manualReviewRequired = true;
    drawdownLatched = true;
    drawdownState = DD_BLOCKED;
    emergencyLock = true;
@@ -156,6 +203,12 @@ void MarkAccountManualReview(const string reason)
       GlobalVariableSet(accountSafetyKey, 1.0);
       GlobalVariablesFlush();
       accountSafetyPersisted = 1.0;
+     }
+   if(accountReviewKey != "")
+     {
+      GlobalVariableSet(accountReviewKey, 1.0);
+      GlobalVariablesFlush();
+      accountReviewPersisted = 1.0;
      }
    PrintFormat("ACCOUNT_MANUAL_REVIEW_LATCHED | reason=%s", reason);
   }
@@ -298,17 +351,28 @@ bool StateTicketIsZero(const string prefix, const string key)
           GlobalVariableGet(prefix + key + "_HI") == 0.0;
   }
 
-bool HasCommittedRuntimeState(const string prefix, const bool requireGeneration=true)
+bool TicketsEqual(const string prefix, const string first, const string second);
+
+bool HasCommittedRuntimeState(const string prefix, const bool requireGeneration=true,
+                              const bool allowLegacyMigration=false)
   {
-   string required[] = {"VERSION", "COMMIT", "PENDING", "EMERGENCY", "DDLATCH", "BASELINE", "CLOSE",
+   string required[] = {"VERSION", "COMMIT", "PENDING", "EMERGENCY", "DDLATCH", "BASELINE",
                         "ACTTIME", "TIME", "TYPE", "VOLUME", "ENTRY", "FILL", "SL",
                         "ACTIVE", "ACTYPE", "ACVOL", "ACENTRY", "ACSL",
                         "ORDER_LO", "ORDER_HI", "DEAL_LO", "DEAL_HI",
-                        "ACTICKET_LO", "ACTICKET_HI", "CLOSETICKET_LO", "CLOSETICKET_HI"};
+                        "ACTICKET_LO", "ACTICKET_HI"};
+   if(!allowLegacyMigration)
+     {
+      ArrayResize(required, ArraySize(required) + 3);
+      required[ArraySize(required) - 3] = "CLOSE";
+      required[ArraySize(required) - 2] = "CLOSETICKET_LO";
+      required[ArraySize(required) - 1] = "CLOSETICKET_HI";
+     }
    for(int i = 0; i < ArraySize(required); i++)
       if(!GlobalVariableCheck(prefix + required[i])) return false;
    if(GlobalVariableGet(prefix + "VERSION") != 1.0 || GlobalVariableGet(prefix + "COMMIT") != 1.0) return false;
    if(requireGeneration && !ValidStateNumber(prefix, "GEN")) return false;
+   if(!allowLegacyMigration && !GlobalVariableCheck(prefix + "GEN")) return false;
    if(GlobalVariableCheck(prefix + "GEN") && !ValidStateNumber(prefix, "GEN")) return false;
    if(GlobalVariableCheck(prefix + "GEN") && !ValidStateInteger(prefix, "GEN", 0.0, 9007199254740991.0)) return false;
    if(!ValidStateInteger(prefix, "PENDING", 0.0, 1.0) ||
@@ -325,7 +389,13 @@ bool HasCommittedRuntimeState(const string prefix, const bool requireGeneration=
       !ValidStateNumber(prefix, "ACVOL") || !ValidStateNumber(prefix, "ACENTRY") ||
       !ValidStateNumber(prefix, "ACSL")) return false;
    string ticketParts[] = {"ORDER_LO", "ORDER_HI", "DEAL_LO", "DEAL_HI",
-                           "ACTICKET_LO", "ACTICKET_HI", "CLOSETICKET_LO", "CLOSETICKET_HI"};
+                           "ACTICKET_LO", "ACTICKET_HI"};
+   if(!allowLegacyMigration)
+     {
+      ArrayResize(ticketParts, ArraySize(ticketParts) + 2);
+      ticketParts[ArraySize(ticketParts) - 2] = "CLOSETICKET_LO";
+      ticketParts[ArraySize(ticketParts) - 1] = "CLOSETICKET_HI";
+     }
    for(int i = 0; i < ArraySize(ticketParts); i++)
       if(!ValidStateInteger(prefix, ticketParts[i], 0.0, 4294967295.0)) return false;
    bool pending = (GlobalVariableGet(prefix + "PENDING") > 0.5);
@@ -354,15 +424,26 @@ bool HasCommittedRuntimeState(const string prefix, const bool requireGeneration=
            GlobalVariableGet(prefix + "ACENTRY") != 0.0 ||
            GlobalVariableGet(prefix + "ACSL") != 0.0 ||
            !StateTicketIsZero(prefix, "ACTICKET")) return false;
-   bool closePending = (GlobalVariableGet(prefix + "CLOSE") > 0.5);
-   if(closePending && StateTicketIsZero(prefix, "CLOSETICKET")) return false;
-   if(!closePending && !StateTicketIsZero(prefix, "CLOSETICKET")) return false;
+   bool closePending = (!allowLegacyMigration && GlobalVariableGet(prefix + "CLOSE") > 0.5);
+   if(!allowLegacyMigration)
+     {
+      if(closePending && StateTicketIsZero(prefix, "CLOSETICKET")) return false;
+      if(!closePending && !StateTicketIsZero(prefix, "CLOSETICKET")) return false;
+      if(closePending && (!active || StateTicketIsZero(prefix, "ACTICKET") ||
+                          !TicketsEqual(prefix, "CLOSETICKET", "ACTICKET"))) return false;
+     }
    return true;
+  }
+
+bool TicketsEqual(const string prefix, const string first, const string second)
+  {
+   return GlobalVariableGet(prefix + first + "_LO") == GlobalVariableGet(prefix + second + "_LO") &&
+          GlobalVariableGet(prefix + first + "_HI") == GlobalVariableGet(prefix + second + "_HI");
   }
 
 double CommittedGeneration(const string prefix)
   {
-   if(!HasCommittedRuntimeState(prefix, false) || !GlobalVariableCheck(prefix + "GEN")) return 0.0;
+   if(!HasCommittedRuntimeState(prefix, true) || !GlobalVariableCheck(prefix + "GEN")) return 0.0;
    return GlobalVariableGet(prefix + "GEN");
   }
 
@@ -383,8 +464,8 @@ bool BackupRuntimeState()
    string previousReadPrefix = stateReadPrefix;
    string backupA = stateVariablePrefix + "BACKUP_A_";
    string backupB = stateVariablePrefix + "BACKUP_B_";
-   bool aValid = HasCommittedRuntimeState(backupA, false);
-   bool bValid = HasCommittedRuntimeState(backupB, false);
+   bool aValid = HasCommittedRuntimeState(backupA, true);
+   bool bValid = HasCommittedRuntimeState(backupB, true);
    string targetPrefix = (!aValid ? backupA : (!bValid ? backupB :
                          (CommittedGeneration(backupA) <= CommittedGeneration(backupB) ? backupA : backupB)));
    stateReadPrefix = targetPrefix;
@@ -502,6 +583,7 @@ void LoadRuntimeState()
    if(MQLInfoInteger(MQL_TESTER)) return;
    runtimeStateLoaded = false;
    runtimeStateEvidence = false;
+   runtimeStateLegacyLoaded = false;
    stateReadPrefix = "";
    string backupA = stateVariablePrefix + "BACKUP_A_";
    string backupB = stateVariablePrefix + "BACKUP_B_";
@@ -512,7 +594,7 @@ void LoadRuntimeState()
    bool candidateFound = false;
    string selectedPrefix = "";
    double selectedGeneration = -1.0;
-   if(HasCommittedRuntimeState(stateVariablePrefix, false))
+   if(HasCommittedRuntimeState(stateVariablePrefix, true))
      {
       candidateFound = true;
       selectedGeneration = CommittedGeneration(stateVariablePrefix);
@@ -520,7 +602,9 @@ void LoadRuntimeState()
    string candidates[3] = {backupA, backupB, legacyBackup};
    for(int i = 0; i < ArraySize(candidates); i++)
      {
-      if(!HasCommittedRuntimeState(candidates[i], false)) continue;
+      bool candidateValid = (i < 2 ? HasCommittedRuntimeState(candidates[i], true) :
+                             HasCommittedRuntimeState(candidates[i], false, true));
+      if(!candidateValid) continue;
       double generation = CommittedGeneration(candidates[i]);
       if(!candidateFound || generation > selectedGeneration)
         {
@@ -543,6 +627,7 @@ void LoadRuntimeState()
    if(selectedPrefix != "")
      {
       stateReadPrefix = selectedPrefix;
+      runtimeStateLegacyLoaded = (selectedPrefix == legacyBackup);
       Print("RUNTIME_STATE_RECOVERED_FROM_BACKUP | newest complete generation selected");
      }
    bool hasVersion = GlobalVariableCheck(StateKey("VERSION"));
@@ -613,8 +698,13 @@ void LoadRuntimeState()
    activePositionVolume = GlobalVariableGet(StateKey("ACVOL"));
    activePositionEntry = GlobalVariableGet(StateKey("ACENTRY"));
    activePositionSL = GlobalVariableGet(StateKey("ACSL"));
-   emergencyClosePending = (GlobalVariableGet(StateKey("CLOSE")) > 0.5);
-   if(!LoadTicket("CLOSETICKET", emergencyCloseTicket))
+   emergencyClosePending = (!runtimeStateLegacyLoaded && GlobalVariableGet(StateKey("CLOSE")) > 0.5);
+   if(runtimeStateLegacyLoaded)
+     {
+      emergencyClosePending = false;
+      emergencyCloseTicket = 0;
+     }
+   else if(!LoadTicket("CLOSETICKET", emergencyCloseTicket))
      {
       runtimeStateCorrupt = true;
       MarkAccountManualReview("close_intent_ticket_missing");
@@ -834,11 +924,17 @@ bool LoadPeakEquity()
    // LoadRuntimeState() has already inspected primary and backup candidates.
    // Any recovered state or persistent evidence forbids a new peak baseline.
    bool runtimeEvidence = runtimeStateEvidence || runtimeStateLoaded || runtimeStateCorrupt;
-   if(!peakExists && runtimeEvidence)
+   if(manualReviewRequired)
      {
       peakPersistenceHealthy = false;
       emergencyLock = true;
-      if(!runtimeStateCorrupt) SaveRuntimeState();
+      Print("DD_PEAK_BLOCKED_MANUAL_REVIEW | no peak initialization permitted");
+      return false;
+     }
+   if(!peakExists && runtimeEvidence)
+     {
+      peakPersistenceHealthy = false;
+      MarkAccountManualReview("peak_missing_with_runtime_state");
       Print("DD_PEAK_MISSING_WITH_RUNTIME_STATE | not reinitialized; manual review required");
       return false;
      }
@@ -848,8 +944,7 @@ bool LoadPeakEquity()
       if(peakEquity <= 0.0 || !MathIsValidNumber(peakEquity))
         {
          peakPersistenceHealthy = false;
-         emergencyLock = true;
-         if(!runtimeStateCorrupt) SaveRuntimeState();
+         MarkAccountManualReview("peak_corrupt");
          Print("DD_PEAK_CORRUPT | not reinitialized; manual review required");
          return false;
         }
@@ -868,8 +963,7 @@ bool LoadPeakEquity()
    if(!verified)
      {
       peakPersistenceHealthy = false;
-      emergencyLock = true;
-      SaveRuntimeState();
+      MarkAccountManualReview("peak_persistence_failed");
       Print("DD_PEAK_PERSISTENCE_FAILED | entries blocked; manual review required");
       return false;
      }
@@ -897,8 +991,7 @@ void UpdatePeakEquity()
          if(!verified)
            {
             peakPersistenceHealthy = false;
-            emergencyLock = true;
-            SaveRuntimeState();
+            MarkAccountManualReview("peak_update_persistence_failed");
             Print("DD_PEAK_UPDATE_FAILED | entries blocked; manual review required");
             return;
            }
@@ -1032,6 +1125,11 @@ bool TradingAllowed()
            " | DD: ", DoubleToString(ddPct, 2), "%");
 
    UpdateDrawdownState();
+   if(manualReviewRequired)
+     {
+      Print("ENTRY_BLOCKED_ACCOUNT_MANUAL_REVIEW");
+      return false;
+     }
    if(!peakPersistenceHealthy)
      {
       Print("ENTRY_BLOCKED_PEAK_PERSISTENCE_UNHEALTHY");
@@ -1643,10 +1741,33 @@ bool AcquireInstanceLease()
    if(!GlobalVariableCheck(instanceLeaseKey))
       GlobalVariableSet(instanceLeaseKey, 0.0);
    if(GlobalVariableSetOnCondition(instanceLeaseKey, instanceToken, 0.0))
-     { instanceLeaseOwned = true; GlobalVariablesFlush(); return true; }
+     { instanceLeaseOwned = true; lastLeaseHeartbeat = TimeCurrent(); GlobalVariablesFlush(); return true; }
    double current = GlobalVariableGet(instanceLeaseKey);
    PrintFormat("INIT_FAILED_DUPLICATE_OR_ABANDONED_LEASE | lease=%s | existing_token=%.0f | stop all instances, delete this Global Variable manually, then restart", instanceLeaseKey, current);
    return false;
+  }
+
+bool MaintainInstanceLease()
+  {
+   if(MQLInfoInteger(MQL_TESTER)) return instanceLeaseOwned;
+   if(!instanceLeaseOwned || instanceLeaseKey == "")
+     {
+      MarkAccountManualReview("lease_not_owned");
+      return false;
+   }
+   datetime now = TimeCurrent();
+   if(!GlobalVariableCheck(instanceLeaseKey) ||
+      MathAbs(GlobalVariableGet(instanceLeaseKey) - instanceToken) > 1e-9 ||
+      (lastLeaseHeartbeat > 0 && now >= lastLeaseHeartbeat + 5 &&
+       !GlobalVariableSetOnCondition(instanceLeaseKey, instanceToken, instanceToken)))
+     {
+      instanceLeaseOwned = false;
+      MarkAccountManualReview("lease_ownership_lost");
+      Print("LEASE_OWNERSHIP_LOST | all trading actions blocked; no takeover attempted");
+      return false;
+     }
+   lastLeaseHeartbeat = now;
+   return true;
   }
 
 void ReleaseInstanceLease()
@@ -1763,6 +1884,7 @@ int OnInit()
    if((ENUM_ACCOUNT_MARGIN_MODE)AccountInfoInteger(ACCOUNT_MARGIN_MODE) != ACCOUNT_MARGIN_MODE_RETAIL_HEDGING)
      { Print("INIT_FAILED_ACCOUNT_NOT_HEDGING"); return INIT_FAILED; }
    accountSafetyKey = BuildAccountSafetyKey();
+   accountReviewKey = BuildAccountReviewKey();
    if(!LoadAccountSafetyState()) Print("INIT_ACCOUNT_SAFETY_LOAD_FAILED | entries blocked");
    if(!AcquireInstanceLease()) return INIT_FAILED;
 
@@ -1776,7 +1898,7 @@ int OnInit()
    if(controlStartTime <= 0)
      {
       runtimeStateCorrupt = true;
-      emergencyLock = true;
+      MarkAccountManualReview("invalid_control_baseline");
       Print("INIT_CONTROL_BASELINE_INVALID | entries blocked; manual review required");
      }
    if(!DetectExternalActivity())
@@ -1823,7 +1945,12 @@ int OnInit()
       Print("INIT_WARNING_FOREIGN_NETTING_POSITION | entries on this symbol will be blocked");
       SetEmergencyLock(true);
      }
-   if(!runtimeStateLoaded && !runtimeStateEvidence && owned == 0 && !runtimeStateCorrupt) SaveRuntimeState();
+   if(runtimeStateLegacyLoaded && !runtimeStateCorrupt)
+     {
+      if(!SaveRuntimeState()) Print("LEGACY_RUNTIME_MIGRATION_FAILED | manual review required");
+      else Print("LEGACY_RUNTIME_MIGRATED | original legacy evidence preserved");
+     }
+   else if(!runtimeStateLoaded && !runtimeStateEvidence && owned == 0 && !runtimeStateCorrupt) SaveRuntimeState();
    if(emergencyLock) Print("INIT_EMERGENCY_LOCK_ACTIVE | trading remains blocked after restart");
 
    PrintFormat("TrendFollower v1.07 DEMO initialized | symbol=%s | timeframe=%s | magic=%I64u | strategy parameters unchanged",
@@ -1846,6 +1973,7 @@ void OnDeinit(const int reason)
 //+------------------------------------------------------------------+
 void OnTick()
   {
+   if(!MaintainInstanceLease()) return;
    UpdatePeakEquity();
    UpdateDrawdownState();
    bool activityClean = DetectExternalActivity();
