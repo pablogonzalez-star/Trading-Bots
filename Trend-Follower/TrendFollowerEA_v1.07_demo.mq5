@@ -1826,9 +1826,35 @@ void ReleaseInstanceLease()
       Print("LEASE_RETAINED_ON_DEINIT | exposure_or_unreconciled_state_present; manual cleanup required");
       return;
      }
+
    bool released = GlobalVariableSetOnCondition(instanceLeaseKey, 0.0, instanceToken);
    if(!released)
-      Print("LEASE_RELEASE_UNVERIFIED | lease retained; manual cleanup required");
+     {
+      Print("LEASE_RELEASE_FAILED | CAS=false | release not confirmed; lease state/ownership uncertain; do not reuse QA");
+      instanceLeaseOwned = false;
+      return;
+     }
+
+   // GlobalVariablesFlush() has no return value. It requests a flush but
+   // does not prove durable physical storage after a crash or power loss.
+   GlobalVariablesFlush();
+
+   bool keyPresent = GlobalVariableCheck(instanceLeaseKey);
+   double observedLease = 0.0;
+   bool readbackOk = GlobalVariableGet(instanceLeaseKey, observedLease);
+   bool readbackZero = (readbackOk && observedLease == 0.0);
+
+   if(!keyPresent || !readbackOk || !readbackZero)
+     {
+      PrintFormat("LEASE_RELEASE_AMBIGUOUS | CAS=true | flush_requested=true | key_present=%s | readback_ok=%s | observed_lease=%.17g | do_not_reuse_QA",
+                  keyPresent ? "true" : "false",
+                  readbackOk ? "true" : "false",
+                  observedLease);
+      instanceLeaseOwned = false;
+      return;
+     }
+
+   Print("LEASE_RELEASE_CONFIRMED | CAS=true | flush_requested=true | key_present=true | readback_ok=true | readback=0.0 | durable_restart_test_pending");
    instanceLeaseOwned = false;
   }
 
