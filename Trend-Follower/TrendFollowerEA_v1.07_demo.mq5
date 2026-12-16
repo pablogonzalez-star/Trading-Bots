@@ -394,6 +394,7 @@ bool HasCommittedRuntimeState(const string prefix, const bool requireGeneration=
       !ValidStateInteger(prefix, "EMERGENCY", 0.0, 1.0) ||
       !ValidStateInteger(prefix, "DDLATCH", 0.0, 1.0) ||
       !ValidStateInteger(prefix, "ACTIVE", 0.0, 1.0)) return false;
+   if(!allowLegacyMigration && !ValidStateInteger(prefix, "CLOSE", 0.0, 1.0)) return false;
    if(!ValidStateInteger(prefix, "BASELINE", 1.0, 4102444800.0) ||
       !ValidStateInteger(prefix, "ACTTIME", 0.0, 4102444800.0) ||
       !ValidStateInteger(prefix, "TIME", 0.0, 4102444800.0)) return false;
