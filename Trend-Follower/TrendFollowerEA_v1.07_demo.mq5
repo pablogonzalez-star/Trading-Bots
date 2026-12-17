@@ -81,6 +81,77 @@ double   activePositionVolume = 0.0;
 double   activePositionEntry = 0.0;
 double   activePositionSL = 0.0;
 
+//--- Durable diagnostic log (observability only; never gates trading)
+int      diagnosticHandle = INVALID_HANDLE;
+string   diagnosticFileName = "";
+bool     diagnosticOpenErrorLogged = false;
+bool     diagnosticFinalized = false;
+
+double CurrentDrawdownPct();
+
+//+------------------------------------------------------------------+
+//| Durable CSV diagnostics for Strategy Tester and DEMO review.     |
+//+------------------------------------------------------------------+
+void DiagnosticWrite(const string recordType,
+                     const string detail,
+                     const double ema=0.0,
+                     const double adx=0.0,
+                     const double atr=0.0,
+                     const bool buy=false,
+                     const bool sell=false)
+  {
+   if(diagnosticHandle == INVALID_HANDLE) return;
+   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   double balance = AccountInfoDouble(ACCOUNT_BALANCE);
+   double dd = CurrentDrawdownPct();
+   int spread = (int)SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
+   FileWrite(diagnosticHandle, recordType, TimeToString(TimeCurrent(), TIME_DATE|TIME_SECONDS),
+             _Symbol, EnumToString(_Period), DoubleToString(equity, 2),
+             DoubleToString(balance, 2), DoubleToString(peakEquity, 2),
+             DoubleToString(dd, 6), DoubleToString(InpMaxDrawdownPct, 2),
+             IntegerToString((int)drawdownState), drawdownLatched ? "true" : "false",
+             IntegerToString(spread), DoubleToString(ema, 8), DoubleToString(adx, 8),
+             DoubleToString(atr, 8), buy ? "true" : "false", sell ? "true" : "false", detail);
+   FileFlush(diagnosticHandle);
+  }
+
+void DiagnosticInit()
+  {
+   diagnosticFileName = StringFormat("TF107_DIAG_%s_%s_%I64u_%I64d_%I64d_%u.csv",
+                                     _Symbol, EnumToString(_Period), InpMagic,
+                                     AccountInfoInteger(ACCOUNT_LOGIN),
+                                     (long)TimeLocal(), GetTickCount());
+   diagnosticHandle = FileOpen(diagnosticFileName, FILE_WRITE|FILE_CSV|FILE_COMMON|
+                               FILE_SHARE_READ|FILE_SHARE_WRITE, ';');
+   if(diagnosticHandle == INVALID_HANDLE)
+     {
+      if(!diagnosticOpenErrorLogged)
+        {
+         PrintFormat("DIAGNOSTIC_LOG_OPEN_FAILED | file=%s | error=%d", diagnosticFileName, GetLastError());
+         diagnosticOpenErrorLogged = true;
+        }
+      return;
+     }
+   FileWrite(diagnosticHandle, "record_type", "timestamp", "symbol", "timeframe",
+             "equity", "balance", "peak", "dd_pct", "dd_limit_pct", "dd_state",
+             "dd_latched", "spread_points", "ema", "adx", "atr", "buy", "sell", "detail");
+   FileFlush(diagnosticHandle);
+   DiagnosticWrite("META", StringFormat("version=1.07;tester=%s;magic=%I64u;donchian=%d;ema_period=%d;adx_period=%d;adx_min=%.2f;atr_period=%d;atr_stop=%.2f;atr_trail=%.2f;risk=%.2f;max_spread=%d;tester_interval=not_exposed_to_EA",
+                                      MQLInfoInteger(MQL_TESTER) ? "true" : "false", InpMagic,
+                                      InpDonchianPeriod, InpEmaPeriod, InpAdxPeriod, InpAdxMin,
+                                      InpAtrPeriod, InpAtrStopMult, InpAtrTrailMult,
+                                      InpRiskPercent, InpMaxSpread));
+  }
+
+void DiagnosticClose(const int reason)
+  {
+   if(diagnosticHandle == INVALID_HANDLE || diagnosticFinalized) return;
+   DiagnosticWrite("FINAL", StringFormat("reason=OnDeinit;reason_code=%d;file_write_status=ok;drawdown_latched=%s;manual_review=%s;emergency_lock=%s", reason, drawdownLatched ? "true" : "false", manualReviewRequired ? "true" : "false", emergencyLock ? "true" : "false"));
+   FileClose(diagnosticHandle);
+   diagnosticHandle = INVALID_HANDLE;
+   diagnosticFinalized = true;
+  }
+
 //+------------------------------------------------------------------+
 //| Utility: stable hash for a terminal Global Variable key          |
 //+------------------------------------------------------------------+
@@ -1027,6 +1098,7 @@ void UpdateDrawdownState()
      {
       drawdownLatched = true;
       drawdownState = DD_BLOCKED;
+      DiagnosticWrite("DD_TRANSITION", StringFormat("previous_state=NORMAL;new_state=BLOCKED_LATCHED;cause=EQUITY_DRAWDOWN;limit=%.4f", InpMaxDrawdownPct));
       PrintFormat("DRAWDOWN_TRANSITION | state=BLOCKED_LATCHED | dd=%.4f%% | limit=%.4f%%", ddPct, InpMaxDrawdownPct);
       if(!SaveRuntimeState())
         {
@@ -1147,18 +1219,25 @@ bool TradingAllowed()
    if(manualReviewRequired)
      {
       Print("ENTRY_BLOCKED_ACCOUNT_MANUAL_REVIEW");
+      DiagnosticWrite("ENTRY_GATE", "blocked=ACCOUNT_MANUAL_REVIEW");
       return false;
      }
    if(!peakPersistenceHealthy)
      {
       Print("ENTRY_BLOCKED_PEAK_PERSISTENCE_UNHEALTHY");
+      DiagnosticWrite("ENTRY_GATE", "blocked=PEAK_PERSISTENCE_UNHEALTHY");
       return false;
      }
-   if(drawdownLatched || drawdownState == DD_BLOCKED) return false;
+   if(drawdownLatched || drawdownState == DD_BLOCKED)
+     {
+      DiagnosticWrite("ENTRY_GATE", "blocked=DRAWDOWN_LATCHED");
+      return false;
+     }
 
    if(!TradingEnvironmentAllowed())
      {
       Print("ENTRY_BLOCKED_TRADING_ENVIRONMENT");
+      DiagnosticWrite("ENTRY_GATE", "blocked=TRADING_ENVIRONMENT");
       return false;
      }
 
@@ -1169,9 +1248,11 @@ bool TradingAllowed()
         {
          PrintFormat("ENTRY_BLOCKED_SPREAD | spread=%d points | max=%d",
                      (int)spread, InpMaxSpread);
+         DiagnosticWrite("ENTRY_GATE", StringFormat("blocked=SPREAD;spread=%d;max=%d", (int)spread, InpMaxSpread));
          return false;
         }
      }
+   DiagnosticWrite("ENTRY_GATE", "allowed=true");
    return true;
   }
 
@@ -1952,6 +2033,8 @@ int OnInit()
       return INIT_PARAMETERS_INCORRECT;
      }
 
+   DiagnosticInit();
+
    hEma = iMA(_Symbol, _Period, InpEmaPeriod, 0, MODE_EMA, PRICE_CLOSE);
    hAdx = iADX(_Symbol, _Period, InpAdxPeriod);
    hAtr = iATR(_Symbol, _Period, InpAtrPeriod);
@@ -2050,6 +2133,7 @@ void OnDeinit(const int reason)
    if(hEma != INVALID_HANDLE) IndicatorRelease(hEma);
    if(hAdx != INVALID_HANDLE) IndicatorRelease(hAdx);
    if(hAtr != INVALID_HANDLE) IndicatorRelease(hAtr);
+   DiagnosticClose(reason);
    ReleaseInstanceLease();
    Comment("");
   }
@@ -2121,6 +2205,16 @@ void OnTick()
                (int)SymbolInfoInteger(_Symbol, SYMBOL_SPREAD),
                buySignal ? "true" : "false",
                sellSignal ? "true" : "false");
+
+   string barReason = "VALID_SIGNAL_ENTRY_GATE_PENDING";
+   if(!buySignal && !sellSignal)
+     {
+      barReason = StringFormat("NO_VALID_SIGNAL;donchian=%s;ema=%s;adx=%s",
+                              (close1 > upper || close1 < lower) ? "pass" : "fail",
+                              (close1 > ema || close1 < ema) ? "pass" : "fail",
+                              adx > InpAdxMin ? "pass" : "fail");
+     }
+   DiagnosticWrite("BAR", StringFormat("bar=%s;%s", TimeToString(iTime(_Symbol, _Period, 1), TIME_DATE|TIME_SECONDS), barReason), ema, adx, atr, buySignal, sellSignal);
 
    ulong ticket = 0;
    ENUM_POSITION_TYPE type;
